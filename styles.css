@@ -297,3 +297,19 @@ input.time24.bad-time{border-color:#b23a2e;outline:2px solid #b23a2e}
 .claims-sub{margin-top:8px;font-weight:700;font-size:14px}
 .claims-line{color:#1d3f7a}
 @media (max-width: 380px){.claim-fields{grid-template-columns:1fr 1fr}.claim-fields .field:first-child{grid-column:1/-1}}
+
+/* v1.7.4: stop native date inputs from spilling into the next column on phones */
+form .grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+.field,.claim-fields .field,.claim-row{min-width:0;max-width:100%}
+.field input,.field select,.field textarea,.toolbar input,.toolbar select,
+input[type=date],input[type=time],input[type=datetime-local]{
+  width:100%;max-width:100%;min-width:0;box-sizing:border-box}
+input[type=date],input[type=time],input[type=datetime-local]{
+  -webkit-appearance:none;appearance:none;display:block}
+input[type=date]::-webkit-date-and-time-value,input[type=time]::-webkit-date-and-time-value{text-align:left;min-width:0}
+@media (min-width:760px){form .grid{grid-template-columns:repeat(3,minmax(0,1fr))}}
+@media (orientation: landscape) and (max-height: 540px) and (max-width: 700px){form .grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media (max-width: 400px){
+  form .grid{grid-template-columns:minmax(0,1fr)}
+  input[type=date],input[type=time]{padding-left:8px;padding-right:8px}
+}
