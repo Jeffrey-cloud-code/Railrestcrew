@@ -673,7 +673,7 @@
   }
 
   function privacyNote() {
-    return '<p class="disclaimer privacy-note">Published by MoneyMakerAI. Reference tool only — always verify with your railroad\'s official rules, bulletins, and collective agreement. Privacy: all trip logs and settings stay privately on your device; nothing is sent to any server.</p>';
+    return '<p class="disclaimer privacy-note">Published by MoneyMakerAI. Reference tool only — always verify with your railroad\'s official rules, bulletins, and collective agreement. Privacy: all trip logs and settings stay privately on your device; nothing is sent to any server. © 2026 MoneyMakerAI. All rights reserved.</p>';
   }
 
   function disclaimer() {

@@ -52,3 +52,7 @@ Not affiliated with CPKC, TCRC or Transport Canada. Not an official timeslip, cr
   as entered wall-clock times in the selected zone; durations are true elapsed hours across daylight-saving changes.
 - Header badge shows railroad (if set), active ruleset and time-zone label.
 - Tests: `node tests/engine.test.js` and `node tests/rulesets.test.js`.
+
+## License & Copyright
+
+© 2026 MoneyMakerAI. All rights reserved. No license is granted to copy, redistribute, or resell this software.
