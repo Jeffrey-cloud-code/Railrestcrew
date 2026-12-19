@@ -313,3 +313,10 @@ input[type=date]::-webkit-date-and-time-value,input[type=time]::-webkit-date-and
   form .grid{grid-template-columns:minmax(0,1fr)}
   input[type=date],input[type=time]{padding-left:8px;padding-right:8px}
 }
+
+/* Pay settings (v1.8.0) */
+.stub-helper{border:1px dashed var(--line);border-radius:10px;padding:8px 10px;background:#fffdf6}
+.stub-helper summary{font-weight:700;cursor:pointer;min-height:32px}
+.pay-extras .check{margin-top:4px}
+/* v1.8.0: checkboxes keep their own size (not stretched by the full-width input rule) */
+input[type=checkbox],input[type=radio]{width:22px;max-width:22px;min-width:22px;flex:0 0 auto}

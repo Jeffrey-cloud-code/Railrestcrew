@@ -756,15 +756,53 @@
   }
 
   /** Pay estimate for one trip. Rates are user-set; blank = no estimate. */
+  /** 12.5 mph basis (100 miles = 8 hours): convert any one rate into all three. */
+  function ratesFrom(kind, value) {
+    var v = num(value);
+    if (v == null || v < 0) return null;
+    var hourly, day;
+    if (kind === "hourly") { hourly = v; day = v * 8; }
+    else if (kind === "day") { day = v; hourly = v / 8; }
+    else if (kind === "mile") { day = v * 100; hourly = v * 12.5; }
+    else return null;
+    return { hourly: hourly, day: day, mile: day / 100 };
+  }
+  /** Pay stub helper: gross plus hours or miles -> all three rates. */
+  function ratesFromStub(gross, hours, miles) {
+    var g = num(gross);
+    if (g == null || g < 0) return null;
+    var h = num(hours), m = num(miles);
+    if (h != null && h > 0) return ratesFrom("hourly", g / h);
+    if (m != null && m > 0) return ratesFrom("mile", g / m);
+    return null;
+  }
+
   function tripPay(trip, settings) {
     settings = settings || {};
     if (trip.payAmount != null) return { amount: trip.payAmount, source: "entered" };
     var mode = settings.payMode || "hourly";
+    if (mode === "flat") mode = "trip";
+    if (mode === "none") return null;
     var total = 0, used = false;
     var dh = dutyHours(trip);
     if (mode === "hourly") {
       var hr = num(settings.hourlyRate);
-      if (hr != null && dh != null) { total += hr * dh; used = true; }
+      if (hr == null && num(settings.mileRate) != null) hr = num(settings.mileRate) * 12.5;
+      if (hr != null && dh != null) {
+        if (settings.otAfter8 && dh > 8) total += hr * 8 + hr * 1.5 * (dh - 8);
+        else total += hr * dh;
+        if (settings.shiftDiff) {
+          var on = R.parseLocal(trip.onDuty);
+          if (on) {
+            var hh = on.getHours();
+            var diff = null;
+            if (hh >= 14 && hh <= 21) diff = num(settings.shiftDiffAfternoon);
+            else if (hh >= 22 || hh <= 5) diff = num(settings.shiftDiffNight);
+            if (diff != null) total += diff * dh;
+          }
+        }
+        used = true;
+      }
     } else if (mode === "mileage") {
       var mr = num(settings.mileRate);
       if (mr != null && trip.miles != null) { total += mr * trip.miles; used = true; }
@@ -870,6 +908,8 @@
     sortTrips: sortTrips,
     dutyHours: dutyHours,
     hoursWorked: hoursWorked,
+    ratesFrom: ratesFrom,
+    ratesFromStub: ratesFromStub,
     normalizeClaims: normalizeClaims,
     claimsTotals: claimsTotals,
     claimsText: claimsText,

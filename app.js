@@ -4,7 +4,8 @@
   var E = window.RRC, R = window.CrewRules, TZ = window.RRCTZ;
   var KEY = "railrestcrew.v1";
   var DEFAULT_SETTINGS = {
-    homeTerminal: "", payMode: "hourly", hourlyRate: "", mileRate: "", tripRate: "",
+    homeTerminal: "", payMode: "hourly", hourlyRate: "", mileRate: "", tripRate: "", basicDayRate: "",
+    otAfter8: false, shiftDiff: false, shiftDiffAfternoon: "", shiftDiffNight: "",
     resetHours: 32, callLeadMinutes: "", groupMode: "month", clock24: true, accepted: false,
     ruleset: "ca", timeZone: "", railroad: "", customCountry: "",
     customMaxDuty: "", customRestHome: "", customRestAway: "", customCap7: "", customCap28: "", customCapMode: "rolling", customResetHours: ""
@@ -114,6 +115,33 @@
   function pad(n) { return String(n).padStart(2, "0"); }
   function todayStr(d) { d = d ? (TZ ? TZ.toZone(d) : d) : nowZ(); return d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate()); }
   function timeStr(d) { d = TZ ? TZ.toZone(d) : d; return pad(d.getHours()) + ":" + pad(d.getMinutes()); }
+  function basicDayValue(s) {
+    if (s.basicDayRate !== "" && s.basicDayRate != null) return s.basicDayRate;
+    var m = Number(s.mileRate);
+    if (s.mileRate !== "" && s.mileRate != null && isFinite(m)) return (m * 100).toFixed(2);
+    var h = Number(s.hourlyRate);
+    if (s.hourlyRate !== "" && s.hourlyRate != null && isFinite(h)) return (h * 8).toFixed(2);
+    return "";
+  }
+  function setRateFields(r) {
+    var set = function (id, val) { var el = document.getElementById(id); if (el) el.value = val; };
+    if (!r) { return; }
+    set("hourlyRate", r.hourly.toFixed(2));
+    set("basicDayRate", r.day.toFixed(2));
+    set("mileRate", r.mile.toFixed(4));
+  }
+  function syncRatesFrom(el) {
+    var kind = el.dataset.rate;
+    if (!kind) return;
+    if (String(el.value).trim() === "") return; // clearing one field leaves the others alone
+    var r = E.ratesFrom(kind, el.value);
+    if (!r) return;
+    ["hourlyRate", "basicDayRate", "mileRate"].forEach(function (id) {
+      var o = document.getElementById(id);
+      if (!o || o === el) return;
+      o.value = id === "mileRate" ? r.mile.toFixed(4) : (id === "hourlyRate" ? r.hourly.toFixed(2) : r.day.toFixed(2));
+    });
+  }
   function money(n) { return "$" + Number(n).toFixed(2); }
   function termLabel(t) { return t === "away" ? "AFHT" : t === "home-remote" ? "Remote home" : "Home terminal"; }
   function toast(msg) {
@@ -640,12 +668,28 @@
     return countryBlock + '<form id="settings-form" class="card" autocomplete="off"><h2>Settings</h2><div class="grid">' +
       field("homeTerminal", "Home terminal (optional)", '<input type="text" id="homeTerminal" name="homeTerminal" value="' + v("homeTerminal") + '">', "Used as the default origin.", true) +
       '<div class="field full"><label for="payMode">Pay estimate method</label><select id="payMode" name="payMode">' +
-        '<option value="hourly"' + (s.payMode === "hourly" ? " selected" : "") + '>Hourly (rate × duty hours)</option>' +
-        '<option value="mileage"' + (s.payMode === "mileage" ? " selected" : "") + '>Mileage (rate per mile × miles)</option>' +
-        '<option value="trip"' + (s.payMode === "trip" ? " selected" : "") + '>Per trip (flat rate)</option></select><span class="hint">Leave rates blank to hide pay estimates. A wage-claim amount entered on a trip always wins.</span></div>' +
-      field("hourlyRate", "Hourly rate ($)", '<input type="number" step="0.01" min="0" inputmode="decimal" id="hourlyRate" name="hourlyRate" value="' + v("hourlyRate") + '" placeholder="blank">') +
-      field("mileRate", "Rate per mile ($)", '<input type="number" step="0.0001" min="0" inputmode="decimal" id="mileRate" name="mileRate" value="' + v("mileRate") + '" placeholder="blank">') +
-      field("tripRate", "Rate per trip ($)", '<input type="number" step="0.01" min="0" inputmode="decimal" id="tripRate" name="tripRate" value="' + v("tripRate") + '" placeholder="blank">') +
+        '<option value="hourly"' + (s.payMode === "hourly" ? " selected" : "") + '>Yard / Hourly</option>' +
+        '<option value="mileage"' + (s.payMode === "mileage" ? " selected" : "") + '>Road / Mileage (per 100 miles)</option>' +
+        '<option value="trip"' + ((s.payMode === "trip" || s.payMode === "flat") ? " selected" : "") + '>Flat rate per trip</option>' +
+        '<option value="none"' + (s.payMode === "none" ? " selected" : "") + '>Claims / manual only</option></select><span class="hint">Leave rates blank to hide pay estimates. A wage-claim amount entered on a trip always wins.</span></div>' +
+      field("hourlyRate", "Hourly rate ($/hr)", '<input type="number" step="0.01" min="0" inputmode="decimal" id="hourlyRate" name="hourlyRate" data-rate="hourly" value="' + v("hourlyRate") + '" placeholder="blank">') +
+      field("basicDayRate", "8-hr basic day / per 100 mi ($)", '<input type="number" step="0.01" min="0" inputmode="decimal" id="basicDayRate" name="basicDayRate" data-rate="day" value="' + esc(basicDayValue(s)) + '" placeholder="blank">') +
+      field("mileRate", "Rate per mile ($/mi)", '<input type="number" step="0.0001" min="0" inputmode="decimal" id="mileRate" name="mileRate" data-rate="mile" value="' + v("mileRate") + '" placeholder="blank">') +
+      field("tripRate", "Flat rate per trip ($)", '<input type="number" step="0.01" min="0" inputmode="decimal" id="tripRate" name="tripRate" value="' + v("tripRate") + '" placeholder="blank">') +
+      '<div class="field full"><span class="hint">12.5 mph basis: 100 miles = 8 hours. Type any one rate and the other two fill in. All rates start blank.</span></div>' +
+      '<div class="field full pay-extras"><label class="check"><input type="checkbox" name="otAfter8" ' + (s.otAfter8 ? "checked" : "") + '> 1.5× overtime after 8 hours (Hourly)</label>' +
+      '<label class="check"><input type="checkbox" name="shiftDiff" ' + (s.shiftDiff ? "checked" : "") + '> Shift differential (Hourly)</label>' +
+      '<div class="grid" style="margin-top:6px">' +
+      field("shiftDiffAfternoon", "Afternoon start 14:00–21:59 (+$/hr)", '<input type="number" step="0.01" min="0" inputmode="decimal" id="shiftDiffAfternoon" name="shiftDiffAfternoon" value="' + v("shiftDiffAfternoon") + '" placeholder="1.50">') +
+      field("shiftDiffNight", "Night start 22:00–05:59 (+$/hr)", '<input type="number" step="0.01" min="0" inputmode="decimal" id="shiftDiffNight" name="shiftDiffNight" value="' + v("shiftDiffNight") + '" placeholder="2.00">') +
+      '</div></div>' +
+      '<div class="field full"><details class="stub-helper"><summary>Calculate from a pay stub</summary>' +
+      '<div class="grid" style="margin-top:8px">' +
+      field("stubGross", "Regular gross pay ($)", '<input type="number" step="0.01" min="0" inputmode="decimal" id="stubGross" placeholder="e.g. 1500.00">') +
+      field("stubHours", "Hours worked", '<input type="number" step="0.25" min="0" inputmode="decimal" id="stubHours" placeholder="e.g. 40">') +
+      field("stubMiles", "Miles paid", '<input type="number" step="1" min="0" inputmode="decimal" id="stubMiles" placeholder="e.g. 1500">') +
+      '</div><div class="actions" style="margin-top:8px"><button type="button" class="btn secondary small" data-action="stub-fill">Fill my rates</button></div>' +
+      '<p class="small muted" id="stub-msg" style="margin:6px 0 0">Enter gross pay and either hours or miles. Uses the 12.5 mph basis.</p></details></div>' +
       '<div class="field"><label for="resetHours">Reset break minimum</label><select id="resetHours" name="resetHours"><option value="32"' + (Number(s.resetHours) !== 36 ? " selected" : "") + '>32 h (DRPR freight)</option><option value="36"' + (Number(s.resetHours) === 36 ? " selected" : "") + '>36 h</option></select></div>' +
       field("callLeadMinutes", "Call lead (minutes, optional)", '<input type="number" step="5" min="0" max="720" inputmode="numeric" id="callLeadMinutes" name="callLeadMinutes" value="' + v("callLeadMinutes") + '" placeholder="e.g. 120">', "Not a TC rule. Shows earliest call = available − lead.") +
       '</div><div class="actions"><button class="btn" type="submit">Save settings</button></div></form>' +
@@ -779,6 +823,17 @@
     var act = ev.target.closest("[data-action]");
     if (!act) return;
     var a = act.dataset.action;
+    if (a === "stub-fill") {
+      var g = (document.getElementById("stubGross") || {}).value;
+      var hh = (document.getElementById("stubHours") || {}).value;
+      var mm = (document.getElementById("stubMiles") || {}).value;
+      var rr = E.ratesFromStub(g, hh, mm);
+      var msg = document.getElementById("stub-msg");
+      if (!rr) { if (msg) msg.textContent = "Enter gross pay and either hours worked or miles paid."; return; }
+      setRateFields(rr);
+      if (msg) msg.textContent = "Rates filled: $" + rr.hourly.toFixed(2) + "/hr · $" + rr.day.toFixed(2) + " per 100 mi · $" + rr.mile.toFixed(4) + "/mi. Tap Save settings to keep them.";
+      return;
+    }
     if (a === "claim-add" || a === "claim-remove") {
       var form = $("#trip-form"); if (!form) return;
       draft = readForm(form);
@@ -841,6 +896,7 @@
   document.addEventListener("input", function (ev) {
     if (ev.target.classList && ev.target.classList.contains("time24")) autoColon(ev.target, ev);
     if (ev.target.closest("#trip-form")) { draft = readForm($("#trip-form")); updatePreview(); }
+    if (ev.target.dataset && ev.target.dataset.rate) syncRatesFrom(ev.target);
     if (ev.target.closest && ev.target.closest(".claim-row")) refreshClaimsSubtotal();
     if (ev.target.id === "search") {
       filters.q = ev.target.value;
@@ -880,7 +936,9 @@
     if (ev.target.id === "settings-form") {
       var f = new FormData(ev.target);
       var s = state.settings;
-      ["homeTerminal", "payMode", "hourlyRate", "mileRate", "tripRate", "callLeadMinutes"].forEach(function (k) { s[k] = (f.get(k) || "").trim(); });
+      ["homeTerminal", "payMode", "hourlyRate", "mileRate", "tripRate", "basicDayRate", "shiftDiffAfternoon", "shiftDiffNight", "callLeadMinutes"].forEach(function (k) { s[k] = (f.get(k) || "").trim(); });
+      s.otAfter8 = f.get("otAfter8") === "on";
+      s.shiftDiff = f.get("shiftDiff") === "on";
       s.resetHours = Number(f.get("resetHours")) === 36 ? 36 : 32;
       s.clock24 = true;
       save(); toast("Settings saved"); render();
