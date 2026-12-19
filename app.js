@@ -1,0 +1,1057 @@
+/* RailRestCrew UI. All data stays in this browser (localStorage). */
+(function () {
+  "use strict";
+  var E = window.RRC, R = window.CrewRules, TZ = window.RRCTZ;
+  var KEY = "railrestcrew.v1";
+  var DEFAULT_SETTINGS = {
+    homeTerminal: "", payMode: "hourly", hourlyRate: "", mileRate: "", tripRate: "",
+    resetHours: 32, callLeadMinutes: "", groupMode: "month", clock24: true, accepted: false,
+    ruleset: "ca", timeZone: "", railroad: "", customCountry: "",
+    customMaxDuty: "", customRestHome: "", customRestAway: "", customCap7: "", customCap28: "", customCapMode: "rolling", customResetHours: ""
+  };
+  var RAILROAD_OPTIONS = ["CPKC", "CN", "BNSF", "Union Pacific (UP)", "CSX", "Norfolk Southern (NS)", "VIA Rail", "Amtrak"];
+
+  var state = { trips: [], settings: Object.assign({}, DEFAULT_SETTINGS) };
+  var view = "now";
+  var editingId = null;
+  var filters = { q: "", shortOnly: false };
+  var draft = null;
+
+  // ---------- storage ----------
+  function load() {
+    try {
+      var raw = localStorage.getItem(KEY);
+      if (!raw) return;
+      var obj = JSON.parse(raw);
+      state.trips = (obj.trips || []).map(function (t) { return E.normalizeTrip(t); });
+      state.settings = Object.assign({}, DEFAULT_SETTINGS, obj.settings || {});
+      state.settings.clock24 = true;
+    } catch (e) { console.warn("Could not read saved Time Book", e); }
+  }
+  function save() {
+    try {
+      localStorage.setItem(KEY, JSON.stringify({ version: 1, trips: state.trips, settings: state.settings, savedAt: new Date().toISOString() }));
+      return true;
+    } catch (e) { toast("Could not save — storage may be full or blocked."); return false; }
+  }
+
+  // ---------- helpers ----------
+  function esc(s) {
+    return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) {
+      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
+    });
+  }
+  function $(sel, root) { return (root || document).querySelector(sel); }
+  function $all(sel, root) { return Array.prototype.slice.call((root || document).querySelectorAll(sel)); }
+  function autoColon(el, ev) {
+    var v = el.value;
+    if (ev && ev.inputType && ev.inputType.indexOf("delete") === 0) return;
+    var digits = v.replace(/\D/g, "");
+    if (/^\d{3,4}$/.test(v) && digits.length >= 3) {
+      var d = digits.length === 3 ? "0" + digits : digits;
+      el.value = d.slice(0, 2) + ":" + d.slice(2);
+    } else if (/^\d{2}$/.test(v) && Number(v) <= 23) {
+      el.value = v + ":";
+    }
+  }
+
+  function dur(h) { return R.formatDuration(h); }
+
+  // ---------- 24-hour military time text inputs ----------
+  /** "1430" -> "14:30", "930" -> "09:30", "14.30" -> "14:30", "9" -> "09:00"; "" stays "". */
+  function normalizeTime(v) {
+    v = String(v == null ? "" : v).trim();
+    if (!v) return "";
+    var m;
+    if ((m = v.match(/^(\d{1,2})[:.\s]?(\d{2})$/))) {
+      var h = Number(m[1]), mi = Number(m[2]);
+      if (h > 23 || mi > 59) return v;
+      return String(h).padStart(2, "0") + ":" + m[2];
+    }
+    if ((m = v.match(/^(\d{3,4})$/))) {
+      var d = m[1].padStart(4, "0");
+      if (Number(d.slice(0, 2)) > 23 || Number(d.slice(2)) > 59) return v;
+      return d.slice(0, 2) + ":" + d.slice(2);
+    }
+    if ((m = v.match(/^(\d{1,2})$/)) && Number(m[1]) <= 23) return m[1].padStart(2, "0") + ":00";
+    return v;
+  }
+  function validTime(v) { return /^([01]\d|2[0-3]):[0-5]\d$/.test(v || ""); }
+  function timeInput(id, val, ph) {
+    return '<input type="text" class="time24" id="' + id + '" name="' + id + '" value="' + val + '" placeholder="' + ph +
+      '" inputmode="numeric" pattern="[0-9:. ]*" maxlength="5" autocomplete="off" enterkeyhint="next" aria-label="24-hour time HH:MM">';
+  }
+  function tripHoursText(h) {
+    if (h == null || isNaN(h)) return "—";
+    return dur(h) + " (" + h.toFixed(2) + " hrs)";
+  }
+  function hoursWorkedCard(compact) {
+    var w = E.hoursWorked(state.trips, nowZ());
+    function cell(label, h, n) {
+      return '<div class="hw-cell"><div class="k">' + label + '</div><div class="v mono">' + dur(h) + '</div><div class="s">' + h.toFixed(2) + ' hrs · ' + n + ' trip' + (n === 1 ? "" : "s") + '</div></div>';
+    }
+    return '<div class="card hours-worked' + (compact ? " compact" : "") + '" id="hours-worked"><h2>Total hours worked</h2><div class="hw-grid">' +
+      cell("All-time", w.allTime, w.trips) + cell("Last 7 days", w.last7, w.trips7) + cell("Last 30 days", w.last30, w.trips30) +
+      '</div><p class="small muted" style="margin:8px 0 0">' + w.trips + ' trip' + (w.trips === 1 ? "" : "s") + ' logged in total' +
+      (w.open ? " · includes the trip you're on now, so far" : "") + '.</p></div>';
+  }
+  function zoneAbbr(d) { return TZ ? TZ.abbr(d || undefined) : ""; }
+  // Always 24-hour military time (HH:MM), never AM/PM.
+  function clock(d) { return d ? R.formatClock(d, false) + (TZ ? " " + zoneAbbr(d) : "") : "—"; }
+  function rules() { return E.resolveRules(state.settings); }
+  function applyZone() {
+    if (!TZ) return;
+    var tz = state.settings.timeZone;
+    TZ.setZone(tz && TZ.isValidZone(tz) ? tz : TZ.deviceZone());
+  }
+  function nowZ() { return TZ ? TZ.now() : new Date(); }
+  function rulesetBadge() {
+    var rs = rules();
+    var name = rs.id === "ca" ? "Canada DRPR" : rs.id === "us" ? "US FRA" : "Custom" + (state.settings.customCountry ? " · " + state.settings.customCountry : "");
+    var rr = (state.settings.railroad || "").trim();
+    return (rr ? esc(rr) + " · " : "") + esc(name) + " · " + esc(zoneAbbr());
+  }
+  function pad(n) { return String(n).padStart(2, "0"); }
+  function todayStr(d) { d = d ? (TZ ? TZ.toZone(d) : d) : nowZ(); return d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate()); }
+  function timeStr(d) { d = TZ ? TZ.toZone(d) : d; return pad(d.getHours()) + ":" + pad(d.getMinutes()); }
+  function money(n) { return "$" + Number(n).toFixed(2); }
+  function termLabel(t) { return t === "away" ? "AFHT" : t === "home-remote" ? "Remote home" : "Home terminal"; }
+  function toast(msg) {
+    var el = $("#toast"); el.textContent = msg; el.hidden = false;
+    clearTimeout(toast._t); toast._t = setTimeout(function () { el.hidden = true; }, 2600);
+  }
+  function download(name, text, type) {
+    var blob = new Blob([text], { type: type || "text/plain" });
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement("a");
+    a.href = url; a.download = name; document.body.appendChild(a); a.click();
+    setTimeout(function () { URL.revokeObjectURL(url); a.remove(); }, 500);
+  }
+  function openTrip() {
+    var now = new Date();
+    return E.sortTrips(state.trips).filter(function (t) { return !t.offDuty && R.parseLocal(t.onDuty) <= now; }).pop() || null;
+  }
+
+  // ---------- Status ----------
+  function bar(label, used, cap, level, note) {
+    var pct = Math.max(0, Math.min(100, used / cap * 100));
+    return '<div><div class="bar-head"><span>' + label + '</span><b>' + used.toFixed(1) + ' / ' + cap + ' h</b></div>' +
+      '<div class="bar ' + level + '"><i style="width:' + pct.toFixed(1) + '%"></i></div>' +
+      '<div class="bar-note">' + note + '</div></div>';
+  }
+
+  function leftNote(used, cap) { var l = cap - used; return l >= 0 ? dur(l) + " left" : dur(-l) + " over"; }
+
+  function limitsCards(st, rs) {
+    var h = "";
+    if (rs.id === "us") {
+      var mn = ["January","February","March","April","May","June","July","August","September","October","November","December"][st.monthStart.getMonth()];
+      h += '<div class="card"><h2>Hours of service limits</h2><div class="bars">' +
+        bar(mn + " (calendar month, limit 276 h)", st.monthHours, 276, st.levelMonth, leftNote(st.monthHours, 276) + " · on-duty + limbo time") +
+        bar("Last 7 days (reference)", st.h7, 60, "ok", "Reference only under FRA") +
+        '</div></div>';
+      var c = st.consecutive;
+      h += '<div class="card"><h2>Consecutive days <span class="pill ' + (c.level || "none") + '">' + c.streak + ' day' + (c.streak === 1 ? "" : "s") + '</span></h2>' +
+        '<p style="margin:0">' + esc(c.text) + '</p>' +
+        '<p class="small muted" style="margin-bottom:0">As per FRA rest rules: starting work 6 days in a row means 48 h off at your home terminal; 7 days in a row means 72 h off. The count starts over after 48 h or more off.</p></div>';
+      return h;
+    }
+    var cap7 = rs.id === "custom" ? rs.cap7 : 60;
+    var cap28 = rs.id === "custom" ? rs.cap28 : 192;
+    if (rs.id === "custom" && rs.monthly) {
+      h += '<div class="card"><h2>Duty limits</h2><div class="bars">' +
+        bar("Last 7 days (limit " + cap7 + " h)", st.h7, cap7, st.level7, leftNote(st.h7, cap7) + " · the last 7 days, counting back from now") +
+        bar("This calendar month (limit " + cap28 + " h)", st.monthHours, cap28, st.levelMonth, leftNote(st.monthHours, cap28)) +
+        '</div></div>';
+    } else {
+      h += '<div class="card"><h2>' + (rs.id === "custom" ? "Duty limits" : "Rolling duty limits") + '</h2><div class="bars">' +
+        bar("Last 7 days (limit " + cap7 + " h)", st.h7, cap7, st.level7, leftNote(st.h7, cap7) + " · the last 7 days, counting back from now") +
+        bar("Last 28 days (limit " + cap28 + " h)", st.h28, cap28, st.level28, leftNote(st.h28, cap28) + " · the last 28 days, counting back from now") +
+        (rs.id === "ca" ? bar("14 days (reference 112 h)", st.h14, 112, "ok", "For reference only — not a hard limit.") +
+        bar(st.year + " year to date (2,500 h reference)", st.yearHours, 2500, st.levelYear === "ok" ? "ok" : st.levelYear, dur(Math.max(0, st.yearLeft)) + " to 2,500 h") : "") +
+        '</div>';
+      if (st.state === "onDuty" && rs.id === "ca") {
+        h += '<p class="small muted" style="margin:10px 0 0">This duty so far counts toward: ' + dur(st.duty7) + ' in the DRPR 7-day window, ' + dur(st.duty28) + ' in the 28-day window (the days before + this trip).</p>';
+      }
+      h += '</div>';
+    }
+    var rb = st.reset;
+    if (rs.id === "custom" && !rb.minHours) return h;
+    h += '<div class="card"><h2>Reset break <span class="pill ' + (rb.level || "none") + '">' + (rb.level === "ok" ? "On track" : rb.level === "warn" ? "Check" : rb.level === "block" ? "Overdue" : "—") + '</span></h2>' +
+      '<p style="margin:0">' + esc(rb.text) + '</p>' +
+      (rb.current && !rb.current.qualified ? '<p class="small muted">Off since ' + clock(rb.current.start) + ' (' + dur(rb.current.offHours) + '). A reset break would be complete at ' + clock(rb.current.qualifiesAt) + ' if you stay off.</p>' : '') +
+      (rs.id === "ca" ? '<p class="small muted" style="margin-bottom:0">A reset break is at least ' + rb.minHours + ' hours off in a row, including two full nights of sleep (10 p.m. to 8 a.m.), as per DRPR. You need one within any 7 days. Change 32 / 36 h in Settings.</p>' :
+        '<p class="small muted" style="margin-bottom:0">Your reset break is any break of ' + rb.minHours + ' h or more.</p>') + '</div>';
+    return h;
+  }
+
+  var FLAG_LABELS = { "time-error": "Check times", "admin-ext": "Paperwork time past 12 h", "admin-over": "Too long past 12 h",
+    "deadhead-over": "Over 12 h (deadhead)", "emergency": "Over 12 h (emergency)", "emergency-over": "Too long past 12 h",
+    "over-12": "Over 12 h", "over-max": "Over max duty time", "limbo-ext": "Extra rest for limbo", "long-night": "Long night trip" };
+  function flagLabel(f) { return FLAG_LABELS[f.code] || "Check"; }
+
+  function renderNow() {
+    var now = nowZ();
+    var st = E.status(state.trips, now, state.settings);
+    var rs = st.rules || rules();
+    var h = "";
+    var heroCls = "hero";
+    if (st.state === "onDuty") {
+      heroCls += st.level === "over" ? " over" : st.level === "warn" ? " warn" : "";
+      h += '<section class="' + heroCls + '"><div class="label">On duty now' + (st.openTrip.train ? " · " + esc(st.openTrip.train) : "") + '</div>' +
+        '<div class="big">' + dur(st.elapsed) + '</div>' +
+        '<div class="sub">' + (st.dutyLeft >= 0 ? dur(st.dutyLeft) + " left before the " + rs.maxDuty + "-hour maximum" : dur(-st.dutyLeft) + " past the " + rs.maxDuty + "-hour maximum") + '</div>' +
+        '<div class="hero-grid"><div><div class="k">On duty</div><div class="v">' + clock(st.onDutyAt) + '</div></div>' +
+        '<div><div class="k">' + rs.maxDuty + '-hour limit</div><div class="v">' + clock(st.dutyLimitAt) + '</div></div></div>' +
+        '<div class="actions"><button class="btn amber" data-action="tieup">Tie up now</button></div></section>';
+    } else if (st.state === "limbo") {
+      h += '<section class="hero resting"><div class="label">Limbo time · waiting for final release</div>' +
+        '<div class="big">Final release ' + clock(st.finalReleaseAt) + '</div>' +
+        '<div class="sub">Rest starts at final release. Rested up at ' + clock(st.restUp) + '.</div>' +
+        '<div class="hero-grid"><div><div class="k">Rest up at</div><div class="v">' + clock(st.restUp) + '</div></div>' +
+        '<div><div class="k">Available</div><div class="v">' + clock(st.available) + '</div></div></div></section>';
+    } else if (st.state === "resting") {
+      heroCls += " resting";
+      var phase = st.restPhase === "mandatory" ? "Mandatory rest" : "Booked rest";
+      h += '<section class="' + heroCls + '"><div class="label">' + phase + ' · ' + termLabel(st.lastTrip.terminalType) + ' terminal</div>' +
+        '<div class="big">' + dur(st.restLeft) + ' left</div>' +
+        '<div class="sub">' + (st.restPhase === "mandatory" ? "Rested up at " : "Booked rest ends ") + clock(st.restPhase === "mandatory" ? st.restUp : st.available) + '</div>' +
+        '<div class="hero-grid"><div><div class="k">Rest up at</div><div class="v">' + clock(st.restUp) + '</div></div>' +
+        '<div><div class="k">Available</div><div class="v">' + clock(st.available) + '</div></div>' +
+        (st.callLeadMinutes ? '<div><div class="k">Earliest call</div><div class="v">' + clock(st.earliestCall) + '</div></div>' : '') +
+        '<div><div class="k">Tied up</div><div class="v">' + clock(st.offDutyAt) + '</div></div></div></section>';
+    } else if (st.state === "available") {
+      h += '<section class="hero"><div class="label">Status</div><div class="big">Available</div>' +
+        '<div class="sub">' + (st.rest ? "Rest complete since " + clock(st.available) + ". " : "") + 'Ready for your next call.</div>' +
+        '<div class="actions"><button class="btn amber" data-action="onduty">On duty now</button></div></section>';
+    } else {
+      h += '<section class="hero"><div class="label">Welcome to RailRestCrew</div><div class="big">Your Time Book is empty</div>' +
+        '<div class="sub">Log your first trip and your rest, call time and rolling totals are worked out automatically.</div>' +
+        '<div class="actions"><button class="btn amber" data-action="onduty">On duty now</button><button class="btn secondary" style="color:#f4efe3;border-color:#f4efe3" data-view="log">Log a past trip</button>' +
+        '<button class="btn secondary" style="color:#f4efe3;border-color:#f4efe3" data-action="demo">Try example trips</button></div></section>';
+    }
+
+    st.warnings.forEach(function (w) {
+      var lvl = /Over|past|More than/.test(w) ? "block" : "";
+      h += '<div class="notice ' + lvl + '">' + esc(w) + '</div>';
+    });
+
+    if (state.trips.length) h += hoursWorkedCard(true);
+
+    h += limitsCards(st, rs);
+
+    // Last few trips
+    var recent = E.sortTrips(state.trips).slice(-3).reverse();
+    if (recent.length) {
+      h += '<div class="card recent"><h2>Recent trips</h2>' + recent.map(function (t) { return tripCard(t, true); }).join("") +
+        '<div class="actions"><button class="btn secondary small" data-view="book">Open Time Book</button></div>' + removeExamplesBtn() + '</div>';
+    }
+    h += privacyNote();
+    return h;
+  }
+
+  // ---------- Claims (v1.7.2) ----------
+  function claimsLine(t) {
+    return t.claims && t.claims.length ? '<div class="r2 claims-line"><span>Claims: ' + esc(E.claimsText(t.claims)) + '</span></div>' : "";
+  }
+  function claimRowsFor(d) {
+    var rows = Array.isArray(d.claims) ? d.claims.map(function (c) {
+      c = c || {};
+      return { type: c.type == null ? "" : String(c.type), hours: c.hours == null ? "" : String(c.hours), amount: c.amount == null ? "" : String(c.amount) };
+    }) : [];
+    if (!rows.length) rows.push({ type: "", hours: "", amount: "" });
+    return rows;
+  }
+  function readClaims(form) {
+    return $all(".claim-row", form).map(function (row) {
+      var g = function (k) { var el = row.querySelector('[data-claim="' + k + '"]'); return el ? el.value : ""; };
+      return { type: g("type"), hours: g("hours"), amount: g("amount") };
+    });
+  }
+  function claimsSubtotalText(rows) {
+    var tot = E.claimsTotals(E.normalizeClaims(rows));
+    if (!tot.anyHours && !tot.anyAmount) return "";
+    var bits = [];
+    if (tot.anyHours) bits.push((Math.round(tot.hours * 100) / 100) + " h");
+    if (tot.anyAmount) bits.push("$" + tot.amount.toFixed(2));
+    return "Claims total: " + bits.join(" · ");
+  }
+  function claimRowHtml(c, i) {
+    return '<div class="claim-row" data-claim-index="' + i + '">' +
+      '<div class="claim-no">Claim ' + (i + 1) + '</div>' +
+      '<div class="claim-fields">' +
+        '<div class="field"><label>Claim type</label><input type="text" data-claim="type" value="' + esc(c.type) + '" placeholder="e.g. TT" autocomplete="off"></div>' +
+        '<div class="field"><label>Hours</label><input type="number" data-claim="hours" step="0.25" min="0" inputmode="decimal" value="' + esc(c.hours) + '" placeholder="e.g. 1.5"></div>' +
+        '<div class="field"><label>Amount ($)</label><input type="number" data-claim="amount" step="0.01" min="0" inputmode="decimal" value="' + esc(c.amount) + '" placeholder="e.g. 50.00"></div>' +
+      '</div>' +
+      '<button type="button" class="claim-remove" data-action="claim-remove" data-claim-remove="' + i + '" aria-label="Remove claim ' + (i + 1) + '" title="Remove claim">×</button>' +
+      '</div>';
+  }
+  function claimsSection(d) {
+    var rows = claimRowsFor(d);
+    var sub = claimsSubtotalText(rows);
+    return '<div class="claims-section" id="claims-section"><h3>Claims</h3>' +
+      '<div id="claim-rows">' + rows.map(claimRowHtml).join("") + '</div>' +
+      '<div class="claims-sub" id="claims-sub"' + (sub ? "" : " hidden") + '>' + esc(sub) + '</div>' +
+      '<div class="actions" style="margin-top:8px"><button type="button" class="btn secondary small" data-action="claim-add">+ Add claim</button></div>' +
+      '</div>';
+  }
+  function refreshClaimsSubtotal() {
+    var form = $("#trip-form"); var box = $("#claims-sub");
+    if (!form || !box) return;
+    var sub = claimsSubtotalText(readClaims(form));
+    box.textContent = sub; box.hidden = !sub;
+  }
+
+  function tripCard(t, compact) {
+    E.setRules(rules());
+    var c = E.computeTrip(t, state.trips);
+    var route = [t.origin, t.destination].filter(Boolean).join(" → ");
+    var pay = E.tripPay(t, state.settings);
+    return '<div class="tcard ' + (t.shortClaim ? "short" : "") + (t.offDuty ? "" : " open") + '" data-edit="' + esc(t.id) + '">' +
+      '<div class="r1"><span>' + esc(t.date) + (t.train ? " · " + esc(t.train) : "") + (t.shortClaim ? ' <span class="tag">SHORT</span>' : "") + demoTag(t) + '</span>' +
+      '<span class="mono">' + (c.dutyHours != null ? dur(c.dutyHours) : "on duty") + '</span></div>' +
+      '<div class="r2"><span class="mono">' + esc(t.onTime) + ' → ' + (t.offTime ? esc(t.offTime) + (t.overnight ? " (+1)" : "") : "…") + '</span>' +
+      (route ? '<span>' + esc(route) + '</span>' : '') + '<span class="muted">Tied up: ' + termLabel(t.terminalType) + '</span>' +
+      (t.tieUpStation ? '<span>Tie-up station: <b>' + esc(t.tieUpStation) + '</b></span>' : '') + '</div>' +
+      claimsLine(t) +
+      (c.rest ? '<div class="r3"><span>Rest up <span class="mono">' + clock(c.rest.restUp) + '</span></span>' +
+        (c.rest.bookedApplied ? '<span>Available <span class="mono">' + clock(c.rest.available) + '</span></span>' : '') +
+        (c.h7 != null && !compact ? '<span>7d ' + c.h7.toFixed(1) + 'h · 28d ' + c.h28.toFixed(1) + 'h</span>' : '') +
+        (pay ? '<span>Est. ' + money(pay.amount) + '</span>' : '') + '</div>' : '') +
+      cardActions(t) +
+      '</div>';
+  }
+
+  var pendingDelete = null; // { id, where: "card" | "form" }
+  function cardActions(t) {
+    var id = esc(t.id);
+    if (pendingDelete && pendingDelete.where === "card" && pendingDelete.id === t.id) {
+      return '<div class="card-actions confirm-row" role="group" aria-label="Confirm delete">' +
+        '<span class="confirm-q">Delete this trip?</span>' +
+        '<button type="button" class="btn small danger solid" data-del-confirm="' + id + '">Confirm delete</button>' +
+        '<button type="button" class="btn small secondary" data-del-cancel="1">Cancel</button></div>';
+    }
+    return '<div class="card-actions">' +
+      '<button type="button" class="btn small secondary" data-edit-btn="' + id + '">✎ Edit</button>' +
+      '<button type="button" class="btn small danger" data-del-btn="' + id + '">🗑 Delete</button></div>';
+  }
+  function rowActions(t) {
+    var id = esc(t.id);
+    if (pendingDelete && pendingDelete.where === "card" && pendingDelete.id === t.id) {
+      return '<div class="card-actions confirm-row"><span class="confirm-q">Delete?</span>' +
+        '<button type="button" class="btn small danger solid" data-del-confirm="' + id + '">Confirm delete</button>' +
+        '<button type="button" class="btn small secondary" data-del-cancel="1">Cancel</button></div>';
+    }
+    return '<div class="card-actions"><button type="button" class="btn small secondary" data-edit-btn="' + id + '">✎ Edit</button>' +
+      '<button type="button" class="btn small danger" data-del-btn="' + id + '">🗑 Delete</button></div>';
+  }
+  function demoTag(t) { return t.demo ? ' <span class="tag example">EXAMPLE</span>' : ""; }
+  function hasDemo() { return state.trips.some(function (t) { return t.demo; }); }
+  function removeExamplesBtn() {
+    return hasDemo() ? '<div class="example-bar no-print"><span>Example trips are loaded for demo.</span>' +
+      '<button type="button" class="btn small secondary" data-action="demo-clear">Remove example trips</button></div>' : "";
+  }
+
+  // ---------- Log form ----------
+  function blankDraft() {
+    var now = new Date();
+    return { date: todayStr(now), train: "", subdivision: "", origin: state.settings.homeTerminal || "", destination: "", terminalType: "home",
+      onTime: "", offTime: "", nextDay: false, endReason: "released", roomReadyTime: "", bookedRest: "", deadhead: false,
+      heldAway: "", miles: "", wageClaim: "", payAmount: "", shortClaim: false, notes: "", claims: [] };
+  }
+
+  function renderLog() {
+    var d = draft || blankDraft();
+    var editing = !!editingId;
+    var rset = rules();
+    function v(k) { return esc(d[k] == null ? "" : d[k]); }
+    var h = '<form id="trip-form" class="card" novalidate autocomplete="off"><h2>' + (editing ? "Edit trip" : "Log a trip") + '</h2>' +
+      '<p class="small muted" style="margin:-4px 0 10px">Enter times in ' + esc(TZ ? TZ.getZone().replace(/_/g, " ") : "local time") + ' (' + esc(zoneAbbr()) + ').</p>' +
+      '<div class="grid">' +
+      field("date", "Date (on duty)", '<input type="date" id="date" name="date" value="' + v("date") + '" required>') +
+      field("train", "Train ID / symbol", '<input type="text" id="train" name="train" value="' + v("train") + '" placeholder="e.g. 101-18">') +
+      field("subdivision", "Subdivision", '<input type="text" id="subdivision" name="subdivision" value="' + v("subdivision") + '" placeholder="e.g. Subdivision name">') +
+      field("tieUpStation", "Tie-up station", '<input type="text" id="tieUpStation" name="tieUpStation" value="' + v("tieUpStation") + '" placeholder="e.g. Kamloops / Alyth Yard">') +
+      field("origin", "Origin", '<input type="text" id="origin" name="origin" value="' + v("origin") + '">') +
+      field("destination", "Destination", '<input type="text" id="destination" name="destination" value="' + v("destination") + '">') +
+      '<div class="field full"><span class="lbl">Rest location (Home terminal vs. AFHT)</span><div class="seg" id="term-seg">' +
+        [["home", "Home terminal"], ["away", "AFHT (Away-from-home terminal)"], ["home-remote", "Remote home"]].map(function (o) {
+          return '<button type="button" data-term="' + o[0] + '" class="' + (d.terminalType === o[0] ? "on" : "") + '">' + o[1] + '</button>';
+        }).join("") + '</div><input type="hidden" name="terminalType" id="terminalType" value="' + v("terminalType") + '"></div>' +
+      field("onTime", "On-duty time", timeInput("onTime", v("onTime"), "14:30")) +
+      field("offTime", "Off-duty time (tie-up)", timeInput("offTime", v("offTime"), "02:15"), "Leave blank if still on duty. Earlier than on-duty = next day.") +
+      '<div class="checks"><label class="check"><input type="checkbox" name="nextDay" ' + (d.nextDay ? "checked" : "") + '> Tied up the next day</label>' +
+      '<label class="check"><input type="checkbox" name="deadhead" ' + (d.deadhead ? "checked" : "") + '> Deadhead</label>' +
+      '<label class="check"><input type="checkbox" name="shortClaim" ' + (d.shortClaim ? "checked" : "") + '> Short claim / grievance</label></div>' +
+      (rset.id === "ca" ? '<div class="field full"><label for="endReason">How the duty ended (for trips over 12 h)</label><select id="endReason" name="endReason">' +
+        [["released", "Released normally"], ["admin", "Paperwork / briefing next crew (up to +45 min)"], ["deadhead", "Deadhead / re-crew / wait for a ride"], ["emergency", "Emergency (up to +4 h)"]].map(function (o) {
+          return '<option value="' + o[0] + '"' + (d.endReason === o[0] ? " selected" : "") + '>' + o[1] + '</option>';
+        }).join("") + '</select></div>' : '') +
+      (rset.id === "us" ? field("limboHours", "Limbo time (hours)", '<input type="number" id="limboHours" name="limboHours" step="0.25" min="0" inputmode="decimal" value="' + v("limboHours") + '">', "Waiting for / in deadhead to final release after off duty. Rest starts at final release.") : '') +
+      '<div class="field away-only" ' + (d.terminalType === "away" ? "" : "hidden") + '><label for="roomReadyTime">Room ready at AFHT rest (optional)</label>' + timeInput("roomReadyTime", v("roomReadyTime"), "02:15") + '<span class="hint">AFHT rest starts when the room is available.</span></div>' +
+      field("bookedRest", "Rest booked (total hours)", '<input type="number" id="bookedRest" name="bookedRest" step="0.5" min="0" max="72" inputmode="decimal" value="' + v("bookedRest") + '" placeholder="e.g. 24">', "Optional. e.g. booked 24 h at home.") +
+      field("heldAway", "Held away (hours)", '<input type="number" id="heldAway" name="heldAway" step="0.25" min="0" inputmode="decimal" value="' + v("heldAway") + '">') +
+      field("miles", "Miles", '<input type="number" id="miles" name="miles" step="0.1" min="0" inputmode="decimal" value="' + v("miles") + '">') +
+      field("payAmount", "Wage claim amount ($)", '<input type="number" id="payAmount" name="payAmount" step="0.01" min="0" inputmode="decimal" value="' + v("payAmount") + '" placeholder="optional">') +
+      field("wageClaim", "Wage claim / timeslip note", '<input type="text" id="wageClaim" name="wageClaim" value="' + v("wageClaim") + '" placeholder="claim #, arbitrary, etc.">', null, true) +
+      '<div class="field full"><label for="notes">Notes</label><textarea id="notes" name="notes" placeholder="Delays, crew, anything to remember">' + v("notes") + '</textarea></div>' +
+      '</div>' +
+      claimsSection(d) +
+      '<div class="preview" id="preview"></div><div class="error" id="form-error" hidden></div>' +
+      '<div class="actions"><button type="submit" class="btn">' + (editing ? "Save changes" : "Save trip") + '</button>' +
+      '<button type="button" class="btn secondary" data-action="cancel-form">Cancel</button>' +
+      (editing ? (pendingDelete && pendingDelete.where === "form" && pendingDelete.id === editingId
+          ? '<span class="confirm-q">Delete this trip?</span><button type="button" class="btn danger solid" data-action="delete-trip-confirm">Confirm delete</button><button type="button" class="btn secondary" data-action="delete-trip-cancel">Cancel</button>'
+          : '<button type="button" class="btn danger" data-action="delete-trip">Delete</button>') : '') + '</div></form>';
+    return h;
+  }
+  function field(id, label, input, hint, full) {
+    return '<div class="field' + (full ? " full" : "") + '"><label for="' + id + '">' + label + '</label>' + input + (hint ? '<span class="hint">' + hint + '</span>' : '') + '</div>';
+  }
+
+  function readForm(form) {
+    var f = new FormData(form);
+    var o = {};
+    ["date", "train", "subdivision", "origin", "destination", "tieUpStation", "terminalType", "onTime", "offTime", "endReason", "roomReadyTime", "bookedRest", "heldAway", "limboHours", "miles", "wageClaim", "payAmount", "notes"].forEach(function (k) { o[k] = f.get(k) || ""; });
+    ["nextDay", "deadhead", "shortClaim"].forEach(function (k) { o[k] = f.get(k) === "on"; });
+    ["onTime", "offTime", "roomReadyTime"].forEach(function (k) { if (o[k]) o[k] = normalizeTime(o[k]) || o[k]; });
+    o.claims = readClaims(form);
+    return o;
+  }
+
+  function updatePreview() {
+    var form = $("#trip-form"); if (!form) return;
+    E.setRules(rules());
+    var o = readForm(form);
+    var box = $("#preview");
+    var badT = ["onTime", "offTime", "roomReadyTime"].filter(function (k) { return o[k] && !/^([01]\d|2[0-3]):[0-5]\d$/.test(o[k]); });
+    if (badT.length) { box.innerHTML = '<span class="error">Enter times in 24-hour military time, like 14:30 or 02:15.</span>'; return; }
+    if (!o.date || !o.onTime) { box.innerHTML = '<span class="muted">Enter the date and on-duty time to see duty and rest.</span>'; return; }
+    var t = E.normalizeTrip(o);
+    if (!t.offDuty) { box.innerHTML = '<b>On duty</b> from ' + clock(R.parseLocal(t.onDuty)) + '. ' + rules().maxDuty + '-hour limit at ' + clock(new Date(R.parseLocal(t.onDuty).getTime() + rules().maxDuty * 3600000)) + '.'; return; }
+    var list = state.trips.filter(function (x) { return x.id !== editingId; }).concat([t]);
+    var c = E.computeTrip(t, list);
+    if (c.error) { box.innerHTML = '<span class="error">' + esc(c.error) + '</span>'; return; }
+    var pay = E.tripPay(t, state.settings);
+    var rows = [
+      ["Trip hours", tripHoursText(c.dutyHours) + (t.overnight ? " (overnight, tied up " + t.offDate + ")" : "")],
+      ["Rest start", clock(c.rest.start) + " · " + termLabel(t.terminalType) + " " + c.rest.baseHours + " h" + (c.rest.extension.applied ? " + " + dur(c.rest.extension.hours) + " extension" : "") + (t.limboHours && rules().id === "us" ? " (after " + t.limboHours + " h limbo)" : "")],
+      ["Rest up at", clock(c.rest.restUp)],
+      ["Available", clock(c.rest.available) + (c.rest.bookedApplied ? " (booked " + t.bookedRest + " h)" : "")],
+      ["Undisturbed 8 h", clock(c.rest.undisturbed.start) + " – " + clock(c.rest.undisturbed.end)],
+    ];
+    var rr = rules();
+    if (rr.id === "us") {
+      var stu = E.status(list, c.rest.start, state.settings);
+      rows.push(["Month total at release", stu.monthHours.toFixed(1) + " / 276 h"]);
+      rows.push(["Consecutive start days", String(stu.consecutive.streak)]);
+    } else {
+      rows.push(["7-day total at tie-up", c.h7.toFixed(1) + " / " + (rr.id === "custom" ? rr.cap7 : 60) + " h"]);
+      rows.push(["28-day total at tie-up", c.h28.toFixed(1) + " / " + (rr.id === "custom" ? rr.cap28 : 192) + " h"]);
+    }
+    if (pay) rows.push(["Est. pay", money(pay.amount)]);
+    box.innerHTML = '<dl>' + rows.map(function (r) { return '<dt>' + r[0] + '</dt><dd>' + esc(r[1]) + '</dd>'; }).join("") + '</dl>' +
+      c.flags.map(function (f) { return '<div class="notice ' + (f.level === "block" ? "block" : f.level === "info" ? "info" : "") + '" style="margin:8px 0 0">' + esc(f.text) + '</div>'; }).join("") +
+      (rules().id !== "us" && c.h7 > (rules().id === "custom" ? rules().cap7 : 60) ? '<div class="notice block" style="margin:8px 0 0">7-day total is over 60 h.</div>' : '') +
+      (rules().id === "ca" && c.h28 > 192 ? '<div class="notice block" style="margin:8px 0 0">28-day total is over 192 h.</div>' : '');
+  }
+
+  function saveForm(form) {
+    var o = readForm(form);
+    var err = $("#form-error");
+    function fail(m) { err.textContent = m; err.hidden = false; }
+    if (!o.date) return fail("Enter the date.");
+    if (!o.onTime) return fail("Enter the on-duty time.");
+    var badSave = ["onTime", "offTime", "roomReadyTime"].filter(function (k) { return o[k] && !/^([01]\d|2[0-3]):[0-5]\d$/.test(o[k]); });
+    if (badSave.length) return fail("Enter times in 24-hour military time, like 14:30 or 02:15.");
+    var t = E.normalizeTrip(o);
+    if (editingId) {
+      var old = state.trips.filter(function (x) { return x.id === editingId; })[0];
+      t.id = editingId; t.createdAt = old ? old.createdAt : t.createdAt; t.demo = !!(old && old.demo); t.updatedAt = new Date().toISOString();
+      if (old && old.offDate && old.offTime === t.offTime && o.nextDay === !!old.nextDay && !o.offDate) { /* keep */ }
+    }
+    var d = R.dutyInterval(t);
+    if (d && d.error) return fail(d.error);
+    if (d && d.hours != null && d.hours > 30 && !confirm("This trip is " + dur(d.hours) + " long. Save it anyway?")) return;
+    // overlap warning
+    var overlap = state.trips.some(function (x) {
+      if (x.id === t.id || !x.offDuty) return false;
+      var a = R.parseLocal(x.onDuty), b = R.parseLocal(x.offDuty);
+      var c = R.parseLocal(t.onDuty), e = t.offDuty ? R.parseLocal(t.offDuty) : new Date();
+      return c < b && a < e;
+    });
+    if (overlap && !confirm("This trip overlaps another trip in your Time Book. Save it anyway?")) return;
+    if (editingId) state.trips = state.trips.map(function (x) { return x.id === editingId ? t : x; });
+    else state.trips.push(t);
+    save();
+    toast(editingId ? "Trip updated" : "Trip saved to your Time Book");
+    editingId = null; draft = null;
+    go("book");
+  }
+
+  // ---------- Time Book ----------
+  function matches(t) {
+    if (filters.shortOnly && !t.shortClaim) return false;
+    var q = filters.q.trim().toLowerCase();
+    if (!q) return true;
+    return [t.date, t.train, t.subdivision, t.origin, t.destination, t.tieUpStation, t.notes, t.wageClaim, termLabel(t.terminalType)].concat((t.claims || []).map(function (c) { return c.type; })).join(" ").toLowerCase().indexOf(q) >= 0;
+  }
+
+  function renderBook() {
+    var all = E.sortTrips(state.trips);
+    var list = all.filter(matches);
+    var mode = state.settings.groupMode || "month";
+    var rrName = (state.settings.railroad || "").trim();
+    var h = '<div class="print-head">RailRestCrew Time Book' + (rrName ? " · " + esc(rrName) : "") + " · " + (rrName ? rulesetBadge().replace(/^.*? · /, "") : rulesetBadge()) + '</div>' +
+      '<div class="card"><h2>Time Book' + (rrName ? ' <span class="muted small">· ' + esc(rrName) + '</span>' : "") + '</h2>' +
+      '<div class="toolbar"><input type="search" id="search" placeholder="Search train, place, notes…" value="' + esc(filters.q) + '" aria-label="Search trips">' +
+      '<select id="groupMode" aria-label="Group by"><option value="month"' + (mode === "month" ? " selected" : "") + '>By month</option><option value="half"' + (mode === "half" ? " selected" : "") + '>Semi-monthly (1–15 / 16–end)</option></select>' +
+      '<label class="check"><input type="checkbox" id="shortOnly"' + (filters.shortOnly ? " checked" : "") + '> Short claims</label></div>' +
+      '<div class="actions no-print" style="margin-top:0"><button class="btn small" data-view="log">＋ Log trip</button>' +
+      '<button class="btn secondary small" data-action="csv"' + (all.length ? "" : " disabled") + '>Export CSV</button>' +
+      '<button class="btn secondary small" data-action="print">Print</button></div>' + removeExamplesBtn() + '</div>';
+    h += hoursWorkedCard(false);
+    if (!all.length) return h + '<div class="card empty">No trips yet. Tap <b>Log trip</b> to start your Time Book.</div>' + disclaimer();
+    if (!list.length) return h + '<div class="card empty">No trips match.</div>';
+
+    var groups = {};
+    list.forEach(function (t) { var k = E.groupKey(t, mode); (groups[k] = groups[k] || []).push(t); });
+    var showPay = all.some(function (t) { return E.tripPay(t, state.settings); });
+    Object.keys(groups).sort().reverse().forEach(function (k) {
+      var g = groups[k];
+      var totH = 0, miles = 0, pay = 0, shorts = 0;
+      g.forEach(function (t) { var dh = E.dutyHours(t); if (dh != null) totH += dh; if (t.miles) miles += t.miles; var p = E.tripPay(t, state.settings); if (p) pay += p.amount; if (t.shortClaim) shorts++; });
+      h += '<section class="ledger-group"><div class="ledger-head"><h3>' + esc(E.groupLabel(k)) + '</h3><div class="tot">' + g.length + ' trip' + (g.length === 1 ? "" : "s") + ' · ' + dur(totH) +
+        (miles ? " · " + miles.toFixed(1) + " mi" : "") + (showPay ? " · est. " + money(pay) : "") + (shorts ? " · " + shorts + " short" : "") + '</div></div>';
+      h += '<div class="table-wrap"><table class="ledger"><thead><tr><th>Date</th><th>Train</th><th>From → To</th><th>Tied up</th><th class="n">On</th><th class="n">Off</th><th class="n">Duty</th><th>Rest up</th><th>Available</th><th class="n">Booked</th><th class="n">7d</th><th class="n">28d</th><th class="n">Mi</th>' + (showPay ? '<th class="n">Est. pay</th>' : '') + '<th>Notes</th><th class="no-print">Actions</th></tr></thead><tbody>';
+      g.forEach(function (t) {
+        var c = E.computeTrip(t, all);
+        var p = E.tripPay(t, state.settings);
+        var notes = [t.deadhead ? "DH" : "", t.heldAway != null ? "HA " + t.heldAway + "h" : "", t.wageClaim, t.notes].filter(Boolean).join(" · ");
+        h += '<tr class="' + (t.shortClaim ? "short" : "") + (t.offDuty ? "" : " open") + '" data-edit="' + esc(t.id) + '">' +
+          '<td class="mono">' + esc(t.date.slice(5)) + (t.shortClaim ? ' <span class="tag">SHORT</span>' : '') + demoTag(t) + '</td>' +
+          '<td>' + esc(t.train) + (t.subdivision ? '<div class="flags">' + esc(t.subdivision) + '</div>' : '') + '</td>' +
+          '<td>' + esc([t.origin, t.destination].filter(Boolean).join(" → ")) + '</td>' +
+          '<td>' + termLabel(t.terminalType) + (t.tieUpStation ? '<div class="flags">Tie-up station: ' + esc(t.tieUpStation) + '</div>' : '') + '</td>' +
+          '<td class="n">' + esc(t.onTime) + '</td>' +
+          '<td class="n">' + (t.offTime ? esc(t.offTime) + (t.overnight ? "<sup>+1</sup>" : "") : "…") + '</td>' +
+          '<td class="n">' + (c.dutyHours != null ? dur(c.dutyHours) : "open") + '</td>' +
+          '<td class="mono">' + (c.rest ? clock(c.rest.restUp) : "—") + (c.rest && c.rest.extension.applied ? ' <span class="flags">ext.</span>' : '') + '</td>' +
+          '<td class="mono">' + (c.rest ? clock(c.rest.available) : "—") + '</td>' +
+          '<td class="n">' + (t.bookedRest != null ? t.bookedRest : "") + '</td>' +
+          '<td class="n"' + (c.h7 > 60 ? ' style="color:#b23a2e;font-weight:700"' : '') + '>' + (c.h7 != null ? c.h7.toFixed(1) : "") + '</td>' +
+          '<td class="n"' + (c.h28 > 192 ? ' style="color:#b23a2e;font-weight:700"' : '') + '>' + (c.h28 != null ? c.h28.toFixed(1) : "") + '</td>' +
+          '<td class="n">' + (t.miles != null ? t.miles : "") + '</td>' +
+          (showPay ? '<td class="n">' + (p ? money(p.amount) : "") + '</td>' : '') +
+          '<td>' + esc(notes) + (t.claims && t.claims.length ? '<div class="flags claims-cell">Claims: ' + esc(E.claimsText(t.claims)) + '</div>' : '') + (c.flags.length ? '<div class="flags">' + esc(c.flags.map(flagLabel).join(", ")) + '</div>' : '') + '</td>' + '<td class="row-actions no-print">' + rowActions(t) + '</td></tr>';
+      });
+      h += '</tbody></table></div>';
+      h += '<div class="ledger-cards">' + g.slice().reverse().map(function (t) { return tripCard(t); }).join("") + '</div></section>';
+    });
+    h += '<p class="small muted">Tap a trip to edit it. <span class="swipe-hint">Swipe the table sideways to see all columns. </span><sup>+1</sup> = tied up the next day. Short claims are highlighted.</p>' + disclaimer();
+    return h;
+  }
+
+  // ---------- Rules ----------
+  function renderRules() {
+    var rid = rules().id;
+    if (rid === "us") return renderRulesUS();
+    if (rid === "custom") return renderRulesCustom();
+    return renderRulesCA();
+  }
+  function renderRulesUS() {
+    return '<div class="card rules"><h2>Duty &amp; rest rules used — US FRA</h2>' +
+      '<p class="small muted">Paraphrased from 49 USC 21103 (freight train employees; hours of service recordkeeping in 49 CFR Part 228). Passenger/commuter crews have different rules (49 CFR 228 Subpart F). Agreements can add requirements.</p><dl>' +
+      '<dt>Maximum on duty — 12 consecutive hours (21103(a)(2))</dt><dd>Time waiting for deadhead, or in deadhead from a duty assignment to the place of final release, after 12 h on duty is limbo time: neither on duty nor off duty.</dd>' +
+      '<dt>Off-duty rest — 10 consecutive hours (21103(a)(3))</dt><dd>Applies at home and away terminals. Rest starts at final release.</dd>' +
+      '<dt>Limbo / additional rest (21103(c)(4))</dt><dd>If on-duty time plus limbo time exceeds 12 h, required rest is 10 h plus the excess. Enter limbo hours on the trip.</dd>' +
+      '<dt>Monthly limit — 276 hours (21103(a)(1))</dt><dd>On duty + waiting for / in deadhead to final release + other mandatory service, per calendar month.</dd>' +
+      '<dt>Consecutive days (21103(a)(4))</dt><dd>Starts on 6 consecutive days → at least 48 consecutive hours off at the home terminal. A 7th consecutive day is allowed only to return home from an away terminal; after 7 consecutive days → 72 consecutive hours off at the home terminal.</dd>' +
+      '<dt>Communication during rest (21103(e))</dt><dd>The railroad may not contact you during the minimum 10 h rest or additional rest in a way that could disrupt rest.</dd>' +
+      '</dl>' + privacyNote() + '</div>';
+  }
+  function renderRulesCustom() {
+    var c = rules();
+    return '<div class="card rules"><h2>Duty &amp; rest rules used — Custom</h2><dl>' +
+      '<dt>Maximum duty</dt><dd>' + c.maxDuty + ' h</dd>' +
+      '<dt>Rest at home terminal</dt><dd>' + c.restHome + ' h</dd>' +
+      '<dt>Rest away from home / remote home</dt><dd>' + c.restAway + ' h</dd>' +
+      '<dt>Rolling 7-day cap</dt><dd>' + c.cap7 + ' h</dd>' +
+      '<dt>' + (c.monthly ? "Calendar month cap" : "Rolling 28-day cap") + '</dt><dd>' + c.cap28 + ' h</dd>' +
+      '<dt>Reset break</dt><dd>' + (c.resetHours ? c.resetHours + " h continuous off" : "not set") + '</dd>' +
+      '</dl><p class="small">These are the values entered in Settings. Custom rules do not apply Canada or US extensions. Always check your own railway\'s rules and agreement.</p>' + privacyNote() + '</div>';
+  }
+  function renderRulesCA() {
+    return '<div class="card rules"><h2>Duty &amp; rest rules used — Canada DRPR</h2>' +
+      '<p class="small muted">Paraphrased from the public Transport Canada <a href="https://tc.canada.ca/en/rail-transportation/operating-federal-railway/railway-employee-work-rest-rules-medical-rules/duty-rest-period-rules-railway-operating-employees" target="_blank" rel="noopener">Duty and Rest Period Rules for Railway Operating Employees</a> (freight rules in force 25 May 2023) and its application document. Your agreement or company fatigue plan may be stricter.</p><dl>' +
+      '<dt>Maximum duty — 12 h (s. 7.1)</dt><dd>Up to +45 min for admin duties and briefing the next crew only (s. 7.6). Deadhead, re-crew or waiting at the end may go past 12 h (s. 7.7); emergency up to +4 h (s. 7.8).</dd>' +
+      '<dt>Rest extension after long duty (ss. 7.7, 7.8)</dt><dd>Rest is extended by the time over 12 h, or until 08:00, whichever extension is shorter. For deadhead/re-crew this applies only when duty is more than 4 h over 12 (over 16 h).</dd>' +
+      '<dt>Rest at home terminal — 12 h (s. 8.1)</dt><dd>From release from duty.</dd>' +
+      '<dt>Rest away from home or remote home — 10 h (ss. 8.2, 8.3)</dt><dd>Away rest starts when you reach the rest facility or when the room is available.</dd>' +
+      '<dt>Undisturbed rest — 8 h in each rest period (s. 8.4)</dt><dd>Shown as the middle 8 h of the rest, as in the application-document example.</dd>' +
+      '<dt>Booked rest</dt><dd>If you book extra rest (for example up to 24 h at the home terminal under agreement practice), enter the total hours booked. Booked rest can make you available later, never earlier.</dd>' +
+      '<dt>Cumulative limits (ss. 9.1, 9.2)</dt><dd>60 h in 7 consecutive days and 192 h in 28 consecutive days, rolling. A reset break does not zero these totals. 112 h / 14 days is shown as a reference only.</dd>' +
+      '<dt>2,500 h per year</dt><dd>Shown as a reference total for the calendar year.</dd>' +
+      '<dt>Reset break (s. 10.1)</dt><dd>Freight: at least 32 continuous hours off, including two 8-hour undisturbed periods between 22:00 and 08:00, beginning within any consecutive 7 days. A 36 h option is available in Settings.</dd>' +
+      '<dt>Long night trips (ss. 7.2, 7.3)</dt><dd>Flagged when duty is over 10 h and ends between 00:01 and 06:00.</dd>' +
+      '<dt>Call time</dt><dd>Rest ends when you report for duty, not when the phone rings. An optional call-lead time in Settings shows an "earliest call" before your available time.</dd>' +
+      '</dl>' +
+      '<h3>Please confirm</h3><p class="small">The "until 08:00" extension reading, the reset-break start-to-start count, and reset detection (the app cannot tell where a long break off was spent) are interpretations to check against how your terminal applies them.</p>' +
+      privacyNote() + '</div>';
+  }
+
+  // ---------- Settings ----------
+  function renderSettings() {
+    var s = state.settings;
+    function v(k) { return esc(s[k] == null ? "" : s[k]); }
+    var dev = TZ ? TZ.deviceZone() : "";
+    var tzSel = state.settings.timeZone || "";
+    var zoneOpts = '<option value=""' + (tzSel ? "" : " selected") + '>Device time zone (' + esc(dev.replace(/_/g, " ")) + ')</option>' +
+      TZ.ZONES.map(function (z) { return '<option value="' + z[0] + '"' + (tzSel === z[0] ? " selected" : "") + '>' + esc(z[1]) + ' (' + esc(TZ.abbr(null, z[0])) + ')</option>'; }).join("") +
+      (tzSel && !TZ.ZONES.some(function (z) { return z[0] === tzSel; }) ? '<option value="' + esc(tzSel) + '" selected>' + esc(tzSel) + '</option>' : '');
+    var rsid = rules().id;
+    var rrSaved = (state.settings.railroad || "").trim();
+    var rrChoice = !rrSaved ? "" : (RAILROAD_OPTIONS.indexOf(rrSaved) >= 0 ? rrSaved : "__other");
+    var countryBlock = '<div class="card"><h2>Country, railroad &amp; time zone</h2><form id="rules-form" autocomplete="off"><div class="grid">' +
+      '<div class="field full"><label for="ruleset">Country / ruleset</label><select id="ruleset" name="ruleset">' +
+        [["ca", "Canada — Transport Canada DRPR (CPKC, CN, VIA, shortlines)"], ["us", "United States — FRA Hours of Service (BNSF, UP, CSX, NS, CPKC US, Amtrak)"], ["custom", "Custom / other railroad (any country)"]].map(function (o) {
+          return '<option value="' + o[0] + '"' + (rsid === o[0] ? " selected" : "") + '>' + o[1] + '</option>';
+        }).join("") + '</select><span class="hint">Changes how rest, limits and reset are calculated. Your logged trips stay the same.</span></div>' +
+      '<div class="field full"><label for="railroadSel">Railroad / employer (optional)</label><select id="railroadSel" name="railroadSel">' +
+        [["", "None / Not set"]].concat(RAILROAD_OPTIONS.map(function (x) { return [x, x]; })).concat([["__other", "Other / Custom…"]]).map(function (o) {
+          return '<option value="' + esc(o[0]) + '"' + (rrChoice === o[0] ? " selected" : "") + '>' + esc(o[1]) + '</option>';
+        }).join("") + '</select></div>' +
+      '<div class="field full" id="railroad-custom-wrap"' + (rrChoice === "__other" ? "" : " hidden") + '><label for="railroadCustom">Custom railroad name</label><input type="text" id="railroadCustom" name="railroadCustom" value="' + esc(rrChoice === "__other" ? rrSaved : "") + '" placeholder="Type your railroad name" autocomplete="off" autocapitalize="characters"></div>' +
+      '<div class="field full"><span class="hint">Saved automatically. Shown in the header and on printed / exported Time Book pages. <span class="saved-ind" id="saved-rules" role="status" aria-live="polite"></span></span></div>' +
+      '<div class="field full"><label for="timeZone">Time zone</label><select id="timeZone" name="timeZone">' + zoneOpts + '</select></div>' +
+      '<div class="field full"><label for="timeZoneCustom">Or type any IANA time zone</label><input type="text" id="timeZoneCustom" name="timeZoneCustom" placeholder="e.g. Europe/London, Australia/Perth"><span class="hint" id="tz-hint">Active: ' + esc(TZ.getZone()) + ' (' + esc(zoneAbbr()) + '). All times you enter and see are in this zone.</span></div>' +
+      '<div class="custom-only field full" id="custom-fields"' + (rsid === "custom" ? "" : " hidden") + '><div class="grid">' +
+        field("customCountry", "Country / railroad label", '<input type="text" id="customCountry" name="customCountry" value="' + v("customCountry") + '" placeholder="e.g. Australia">') +
+        field("customMaxDuty", "Max duty hours", '<input type="number" step="0.25" min="1" max="24" inputmode="decimal" id="customMaxDuty" name="customMaxDuty" value="' + v("customMaxDuty") + '" placeholder="12">') +
+        field("customRestHome", "Home rest hours", '<input type="number" step="0.25" min="1" max="72" inputmode="decimal" id="customRestHome" name="customRestHome" value="' + v("customRestHome") + '" placeholder="12">') +
+        field("customRestAway", "Away rest hours", '<input type="number" step="0.25" min="1" max="72" inputmode="decimal" id="customRestAway" name="customRestAway" value="' + v("customRestAway") + '" placeholder="10">') +
+        field("customCap7", "Rolling 7-day cap (h)", '<input type="number" step="1" min="1" inputmode="decimal" id="customCap7" name="customCap7" value="' + v("customCap7") + '" placeholder="60">') +
+        '<div class="field"><label for="customCapMode">Second cap type</label><select id="customCapMode" name="customCapMode"><option value="rolling"' + (s.customCapMode !== "month" ? " selected" : "") + '>Rolling 28 days</option><option value="month"' + (s.customCapMode === "month" ? " selected" : "") + '>Calendar month</option></select></div>' +
+        field("customCap28", "28-day / monthly cap (h)", '<input type="number" step="1" min="1" inputmode="decimal" id="customCap28" name="customCap28" value="' + v("customCap28") + '" placeholder="192">') +
+        field("customResetHours", "Reset break hours (optional)", '<input type="number" step="1" min="1" inputmode="decimal" id="customResetHours" name="customResetHours" value="' + v("customResetHours") + '" placeholder="e.g. 32">') +
+      '</div><p class="hint">Blank fields use the placeholder values.</p></div>' +
+      '</div><div class="actions"><button class="btn" type="submit">Save country &amp; time zone</button></div></form></div>';
+    return countryBlock + '<form id="settings-form" class="card" autocomplete="off"><h2>Settings</h2><div class="grid">' +
+      field("homeTerminal", "Home terminal (optional)", '<input type="text" id="homeTerminal" name="homeTerminal" value="' + v("homeTerminal") + '">', "Used as the default origin.", true) +
+      '<div class="field full"><label for="payMode">Pay estimate method</label><select id="payMode" name="payMode">' +
+        '<option value="hourly"' + (s.payMode === "hourly" ? " selected" : "") + '>Hourly (rate × duty hours)</option>' +
+        '<option value="mileage"' + (s.payMode === "mileage" ? " selected" : "") + '>Mileage (rate per mile × miles)</option>' +
+        '<option value="trip"' + (s.payMode === "trip" ? " selected" : "") + '>Per trip (flat rate)</option></select><span class="hint">Leave rates blank to hide pay estimates. A wage-claim amount entered on a trip always wins.</span></div>' +
+      field("hourlyRate", "Hourly rate ($)", '<input type="number" step="0.01" min="0" inputmode="decimal" id="hourlyRate" name="hourlyRate" value="' + v("hourlyRate") + '" placeholder="blank">') +
+      field("mileRate", "Rate per mile ($)", '<input type="number" step="0.0001" min="0" inputmode="decimal" id="mileRate" name="mileRate" value="' + v("mileRate") + '" placeholder="blank">') +
+      field("tripRate", "Rate per trip ($)", '<input type="number" step="0.01" min="0" inputmode="decimal" id="tripRate" name="tripRate" value="' + v("tripRate") + '" placeholder="blank">') +
+      '<div class="field"><label for="resetHours">Reset break minimum</label><select id="resetHours" name="resetHours"><option value="32"' + (Number(s.resetHours) !== 36 ? " selected" : "") + '>32 h (DRPR freight)</option><option value="36"' + (Number(s.resetHours) === 36 ? " selected" : "") + '>36 h</option></select></div>' +
+      field("callLeadMinutes", "Call lead (minutes, optional)", '<input type="number" step="5" min="0" max="720" inputmode="numeric" id="callLeadMinutes" name="callLeadMinutes" value="' + v("callLeadMinutes") + '" placeholder="e.g. 120">', "Not a TC rule. Shows earliest call = available − lead.") +
+      '</div><div class="actions"><button class="btn" type="submit">Save settings</button></div></form>' +
+
+      '<div class="card"><h2>Backup &amp; restore</h2><p class="small muted">Your Time Book is saved automatically in this browser on this device. Nothing is uploaded. Clearing browser data removes it, so download a backup now and then.</p>' +
+      '<div class="actions"><button class="btn secondary" data-action="backup">Download JSON backup</button>' +
+      '<label class="btn secondary">Restore backup<input type="file" id="restore" accept="application/json,.json" hidden></label>' +
+      '<button class="btn secondary" data-action="csv">Export CSV</button></div>' +
+      '<p class="small muted">' + state.trips.length + ' trip' + (state.trips.length === 1 ? "" : "s") + ' saved.</p></div>' +
+
+      '<div class="card"><h2>Example trips &amp; data</h2><div class="actions">' +
+      '<button class="btn secondary" data-action="demo">Load example trips</button>' +
+      (state.trips.some(function (t) { return t.demo; }) ? '<button class="btn secondary" data-action="demo-clear">Remove example trips</button>' : '') +
+      '<button class="btn danger" data-action="wipe">Delete all trips</button></div>' +
+      '<p class="small muted">Example trips are fictional and labelled; remove them any time.</p></div>' +
+      '<div class="card" id="support-card"><h2>Support RailRestCrew</h2>' +
+      '<p class="small" style="margin-top:0">RailRestCrew is <b>100% free</b>, with no paywalls and no locked features. If it helps you, an optional tip helps MoneyMakerAI build more free tools for crews.</p>' +
+      '<div class="actions"><a class="btn amber" id="tip-link" href="https://donate.stripe.com/bJefZi4IG90W1w39c08AE00" target="_blank" rel="noopener noreferrer">Leave an optional tip ♥</a></div>' +
+      '<p class="small muted" style="margin-bottom:0">Opens Stripe in a new tab. Tips are pay-what-you-want in CAD. Tipping is never required.</p></div>' +
+      '<div class="card" id="disclaimer-privacy"><h2>Disclaimer &amp; Privacy</h2>' +
+      '<p class="small" style="margin-top:0">Published by MoneyMakerAI. Reference tool only — always verify with your railroad\'s official rules, bulletins, and collective agreement. Privacy: all trip logs and settings stay privately on your device; nothing is sent to any server.</p>' +
+      '<p class="small" style="margin-bottom:0"><a href="privacy.html" target="_blank" rel="noopener">Read the full Privacy Policy</a></p></div>' +
+      '<div class="card"><h2>Install on your phone</h2><p class="small">Open this page in your browser, then use <b>Add to Home Screen</b> (iPhone: Share button) or <b>Install app</b> (Android Chrome menu). It then opens like an app and works offline.</p></div>' +
+      disclaimer();
+  }
+
+  function privacyNote() {
+    return '<p class="disclaimer privacy-note">Published by MoneyMakerAI. Reference tool only — always verify with your railroad\'s official rules, bulletins, and collective agreement. Privacy: all trip logs and settings stay privately on your device; nothing is sent to any server.</p>';
+  }
+
+  function disclaimer() {
+    return '<p class="disclaimer">RailRestCrew is an unofficial personal notebook and estimator. It is not affiliated with or endorsed by CPKC, TCRC, Transport Canada or any railway or union, and it is not an official timeslip, crew system or clearance to work. Always check against the official rules, your collective agreement and company system.</p>';
+  }
+
+  // ---------- demo ----------
+  function demoTrips() {
+    var base = nowZ();
+    function day(off) {
+      if (TZ) return TZ.wallString(TZ.fromParts(base.getFullYear(), base.getMonth(), base.getDate() + off, 12, 0)).slice(0, 10);
+      var d = new Date(base.getFullYear(), base.getMonth(), base.getDate() + off); return todayStr(d);
+    }
+    var rows = [
+      { o: -9, train: "EX-101", origin: "Home", destination: "Away", on: "06:30", off: "15:10", term: "away", miles: 140 },
+      { o: -8, train: "EX-102", origin: "Away", destination: "Home", on: "04:00", off: "13:20", term: "home", miles: 140, booked: 24 },
+      { o: -6, train: "EX-205", origin: "Home", destination: "Away", on: "21:00", off: "06:40", term: "away", miles: 150 },
+      { o: -5, train: "EX-206", origin: "Away", destination: "Home", on: "19:30", off: "05:15", term: "home", miles: 150, short: true, claim: "Short 1 h claimed" },
+      { o: -3, train: "EX-310", origin: "Home", destination: "Away", on: "14:00", off: "23:45", term: "away", miles: 135 },
+      { o: -2, train: "EX-311", origin: "Away", destination: "Home", on: "12:30", off: "22:10", term: "home", miles: 135, booked: 18 },
+      { o: -1, train: "EX-420", origin: "Home", destination: "Away", on: "17:00", off: "02:30", term: "away", miles: 120, dh: false }
+    ];
+    // Only include the last trip if it has tied up by now
+    return rows.map(function (r) {
+      var t = E.normalizeTrip({ date: day(r.o), train: r.train, origin: r.origin, destination: r.destination, onTime: r.on, offTime: r.off, terminalType: r.term, miles: r.miles, bookedRest: r.booked, shortClaim: r.short, wageClaim: r.claim, notes: "Example trip" });
+      t.demo = true; return t;
+    }).filter(function (t) { return R.parseLocal(t.offDuty) <= new Date(); });
+  }
+
+  // ---------- routing ----------
+  function go(v) {
+    view = v;
+    if (v !== "log") { /* keep draft? */ }
+    render();
+    var sc = document.getElementById("app"); if (sc) sc.scrollTop = 0;
+  }
+
+  function render() {
+    var app = $("#app");
+    applyZone();
+    E.setRules(rules());
+    var html = view === "now" ? renderNow() : view === "log" ? renderLog() : view === "book" ? renderBook() : view === "rules" ? renderRules() : renderSettings();
+    app.innerHTML = html;
+    $all(".bottomnav button").forEach(function (b) { b.classList.toggle("active", b.dataset.view === view); });
+    if (view === "log") updatePreview();
+    tickClock();
+  }
+
+  function tickClock() {
+    var d = nowZ();
+    var badge = $("#rules-badge");
+    if (badge) badge.innerHTML = rulesetBadge();
+    var days = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    $("#clock").innerHTML = days[d.getDay()] + " " + d.getDate() + "<br>" + timeStr(d) + " " + esc(zoneAbbr(d));
+  }
+
+  // ---------- events ----------
+  document.addEventListener("click", function (ev) {
+    var nav = ev.target.closest("[data-view]");
+    if (nav) {
+      var v = nav.dataset.view;
+      if (v === "log" && view !== "log") {
+        var op = openTrip();
+        if (op && !editingId) { editingId = op.id; draft = Object.assign({}, op); toast("Finishing your open trip — add the tie-up time"); }
+        else if (!editingId) draft = null;
+      }
+      go(v); return;
+    }
+    var term = ev.target.closest("[data-term]");
+    if (term) {
+      $("#terminalType").value = term.dataset.term;
+      $all("#term-seg button").forEach(function (b) { b.classList.toggle("on", b === term); });
+      $all(".away-only").forEach(function (el) { el.hidden = term.dataset.term !== "away"; });
+      draft = readForm($("#trip-form"));
+      updatePreview(); return;
+    }
+    var eb = ev.target.closest("[data-edit-btn]");
+    if (eb) {
+      ev.stopPropagation();
+      var te = state.trips.filter(function (x) { return x.id === eb.dataset.editBtn; })[0];
+      pendingDelete = null;
+      if (te) { editingId = te.id; draft = Object.assign({}, te, { nextDay: te.overnight && te.offTime >= te.onTime }); go("log"); }
+      return;
+    }
+    var db = ev.target.closest("[data-del-btn]");
+    if (db) { ev.stopPropagation(); pendingDelete = { id: db.dataset.delBtn, where: "card" }; render(); return; }
+    var dc = ev.target.closest("[data-del-confirm]");
+    if (dc) {
+      ev.stopPropagation();
+      var did = dc.dataset.delConfirm;
+      state.trips = state.trips.filter(function (x) { return x.id !== did; });
+      if (editingId === did) { editingId = null; draft = null; }
+      pendingDelete = null;
+      save(); toast("Trip deleted"); render(); return;
+    }
+    if (ev.target.closest("[data-del-cancel]")) { ev.stopPropagation(); pendingDelete = null; render(); return; }
+    var edit = ev.target.closest("[data-edit]");
+    if (edit) {
+      var t = state.trips.filter(function (x) { return x.id === edit.dataset.edit; })[0];
+      if (t) { editingId = t.id; draft = Object.assign({}, t, { nextDay: t.overnight && t.offTime >= t.onTime }); go("log"); }
+      return;
+    }
+    var act = ev.target.closest("[data-action]");
+    if (!act) return;
+    var a = act.dataset.action;
+    if (a === "claim-add" || a === "claim-remove") {
+      var form = $("#trip-form"); if (!form) return;
+      draft = readForm(form);
+      var rows = claimRowsFor(draft);
+      if (a === "claim-add") rows.push({ type: "", hours: "", amount: "" });
+      else {
+        var idx = Number(act.dataset.claimRemove);
+        if (rows.length <= 1) rows = [{ type: "", hours: "", amount: "" }];
+        else rows.splice(idx, 1);
+      }
+      draft.claims = rows;
+      var keepTop = document.getElementById("app").scrollTop;
+      render();
+      document.getElementById("app").scrollTop = keepTop;
+      var newRows = $all("#claim-rows .claim-row");
+      var focusRow = newRows[a === "claim-add" ? newRows.length - 1 : Math.min(Number(act.dataset.claimRemove) || 0, newRows.length - 1)];
+      if (focusRow && a === "claim-add") { var fi = focusRow.querySelector('[data-claim="type"]'); if (fi) { try { fi.focus({ preventScroll: true }); } catch (e) { fi.focus(); } } }
+      return;
+    }
+    if (a === "onduty") {
+      var now = new Date();
+      draft = Object.assign(blankDraft(), { onTime: timeStr(now) });
+      editingId = null; go("log");
+    } else if (a === "tieup") {
+      var op = openTrip();
+      if (op) { editingId = op.id; draft = Object.assign({}, op, { offTime: timeStr(new Date()) }); go("log"); }
+    } else if (a === "cancel-form") {
+      editingId = null; draft = null; go("now");
+    } else if (a === "delete-trip") {
+      if (editingId) { pendingDelete = { id: editingId, where: "form" }; render(); }
+    } else if (a === "delete-trip-confirm") {
+      if (editingId) {
+        state.trips = state.trips.filter(function (x) { return x.id !== editingId; });
+        save(); editingId = null; draft = null; pendingDelete = null; toast("Trip deleted"); go("book");
+      }
+    } else if (a === "delete-trip-cancel") {
+      pendingDelete = null; render();
+    } else if (a === "csv") {
+      download("RailRestCrew-TimeBook-" + todayStr() + ".csv", E.toCSV(state.trips, state.settings), "text/csv;charset=utf-8");
+      toast("CSV downloaded");
+    } else if (a === "backup") {
+      download("RailRestCrew-backup-" + todayStr() + ".json", E.makeBackup({ trips: state.trips, settings: state.settings }), "application/json");
+      toast("Backup downloaded");
+    } else if (a === "print") {
+      window.print();
+    } else if (a === "demo") {
+      var ex = demoTrips();
+      state.trips = state.trips.filter(function (t) { return !t.demo; }).concat(ex);
+      save(); toast(ex.length + " example trips loaded"); go("now");
+    } else if (a === "demo-clear") {
+      state.trips = state.trips.filter(function (t) { return !t.demo; });
+      save(); toast("Example trips removed"); render();
+    } else if (a === "wipe") {
+      if (confirm("Delete ALL trips from this device? Download a backup first if you want to keep them.")) {
+        state.trips = []; save(); toast("All trips deleted"); render();
+      }
+    }
+  });
+
+  document.addEventListener("input", function (ev) {
+    if (ev.target.classList && ev.target.classList.contains("time24")) autoColon(ev.target, ev);
+    if (ev.target.closest("#trip-form")) { draft = readForm($("#trip-form")); updatePreview(); }
+    if (ev.target.closest && ev.target.closest(".claim-row")) refreshClaimsSubtotal();
+    if (ev.target.id === "search") {
+      filters.q = ev.target.value;
+      var pos = ev.target.selectionStart;
+      render();
+      var s = $("#search"); if (s) { s.focus(); try { s.setSelectionRange(pos, pos); } catch (e) {} }
+    }
+  });
+  document.addEventListener("change", function (ev) {
+    if (ev.target.id === "shortOnly") { filters.shortOnly = ev.target.checked; render(); }
+    if (ev.target.id === "groupMode") { state.settings.groupMode = ev.target.value; save(); render(); }
+    if (ev.target.id === "restore") {
+      var file = ev.target.files && ev.target.files[0];
+      if (!file) return;
+      var reader = new FileReader();
+      reader.onload = function () {
+        try {
+          var data = E.readBackup(String(reader.result));
+          var merge = state.trips.length && confirm("OK = merge with your current trips. Cancel = replace your current trips.");
+          if (merge) {
+            var ids = {}; state.trips.forEach(function (t) { ids[t.id] = true; });
+            state.trips = state.trips.concat(data.trips.filter(function (t) { return !ids[t.id]; }));
+          } else {
+            if (state.trips.length && !confirm("Replace your current " + state.trips.length + " trips with the backup?")) return;
+            state.trips = data.trips;
+          }
+          state.settings = Object.assign({}, DEFAULT_SETTINGS, state.settings, data.settings);
+          save(); toast("Restored " + data.trips.length + " trips"); go("book");
+        } catch (e) { alert("Could not restore: " + e.message); }
+      };
+      reader.readAsText(file);
+    }
+  });
+  document.addEventListener("submit", function (ev) {
+    ev.preventDefault();
+    if (ev.target.id === "trip-form") saveForm(ev.target);
+    if (ev.target.id === "settings-form") {
+      var f = new FormData(ev.target);
+      var s = state.settings;
+      ["homeTerminal", "payMode", "hourlyRate", "mileRate", "tripRate", "callLeadMinutes"].forEach(function (k) { s[k] = (f.get(k) || "").trim(); });
+      s.resetHours = Number(f.get("resetHours")) === 36 ? 36 : 32;
+      s.clock24 = true;
+      save(); toast("Settings saved"); render();
+    }
+    if (ev.target.id === "rules-form") {
+      var g = new FormData(ev.target);
+      var st = state.settings;
+      st.ruleset = ["ca", "us", "custom"].indexOf(g.get("ruleset")) >= 0 ? g.get("ruleset") : "ca";
+      st.railroad = railroadFromForm(g);
+      var typed = (g.get("timeZoneCustom") || "").trim();
+      if (typed) {
+        if (!TZ.isValidZone(typed)) { alert("\"" + typed + "\" is not a valid IANA time zone. Example: Europe/London"); return; }
+        st.timeZone = typed;
+      } else {
+        st.timeZone = g.get("timeZone") || "";
+      }
+      ["customCountry", "customMaxDuty", "customRestHome", "customRestAway", "customCap7", "customCap28", "customCapMode", "customResetHours"].forEach(function (k) { st[k] = (g.get(k) || "").trim(); });
+      applyZone();
+      save(); toast("Saved · " + rulesetBadge().replace(/<[^>]*>/g, "").replace(/&amp;/g, "&")); render();
+    }
+  });
+  document.addEventListener("change", function (ev) {
+    if (ev.target.id === "ruleset") {
+      var cf = $("#custom-fields"); if (cf) cf.hidden = ev.target.value !== "custom";
+    }
+  });
+
+  function railroadFromForm(g) {
+    var sel = g.get("railroadSel") || "";
+    if (sel === "__other") return (g.get("railroadCustom") || "").trim();
+    return sel;
+  }
+
+  var savedTimer = null;
+  function showSaved(id, msg) {
+    var el = document.getElementById(id || "saved-rules");
+    if (!el) return;
+    el.textContent = msg || "✓ Saved";
+    el.classList.add("show");
+    clearTimeout(savedTimer);
+    savedTimer = setTimeout(function () { el.classList.remove("show"); }, 2200);
+  }
+
+  function updateBadge() {
+    var badge = $("#rules-badge");
+    if (badge) badge.innerHTML = rulesetBadge();
+  }
+
+  /** Auto-save the country / railroad / time zone card without re-rendering (keeps focus & typed text). */
+  function autosaveRules(ev) {
+    var form = $("#rules-form");
+    if (!form) return;
+    var t = ev.target;
+    var st = state.settings;
+    if (t.id === "railroadSel") {
+      var wrap = $("#railroad-custom-wrap");
+      if (wrap) wrap.hidden = t.value !== "__other";
+      if (t.value === "__other") {
+        var ci = $("#railroadCustom");
+        st.railroad = ci ? ci.value.trim() : "";
+        if (ci && ev.type === "change") setTimeout(function () { ci.focus(); }, 50);
+      } else {
+        st.railroad = t.value;
+      }
+    } else if (t.id === "railroadCustom") {
+      st.railroad = t.value.trim();
+    } else if (t.id === "ruleset") {
+      st.ruleset = ["ca", "us", "custom"].indexOf(t.value) >= 0 ? t.value : "ca";
+      var cf = $("#custom-fields"); if (cf) cf.hidden = st.ruleset !== "custom";
+      if (st.ruleset === "custom" && ev.type === "change") { save(); E.setRules(rules()); updateBadge(); showSaved(); render(); return; }
+    } else if (t.id === "timeZone") {
+      st.timeZone = t.value || "";
+      var tc = $("#timeZoneCustom"); if (tc) tc.value = "";
+    } else if (t.id === "timeZoneCustom") {
+      var typed = t.value.trim();
+      if (typed && !TZ.isValidZone(typed)) { if (ev.type === "change") showSaved("saved-rules", "Not a valid zone yet"); return; }
+      if (typed) st.timeZone = typed;
+      else { var zs = $("#timeZone"); st.timeZone = zs ? zs.value || "" : ""; }
+    } else if (/^custom/.test(t.id)) {
+      st[t.id] = (t.value || "").trim();
+    } else {
+      return;
+    }
+    applyZone();
+    E.setRules(rules());
+    save();
+    updateBadge();
+    tickClock();
+    showSaved();
+    // Custom rule numbers change the Status/Rules screens, which re-render on next visit.
+  }
+
+  document.addEventListener("input", function (ev) {
+    if (ev.target.closest && ev.target.closest("#rules-form") && ev.target.tagName !== "SELECT") autosaveRules(ev);
+  });
+  document.addEventListener("change", function (ev) {
+    if (ev.target.closest && ev.target.closest("#rules-form")) autosaveRules(ev);
+  });
+
+  // ---------- Mobile keyboard: keep the focused field visible ----------
+  var kbActive = false;
+  function isField(el) {
+    if (!el || !el.matches) return false;
+    if (el.matches("textarea, select")) return true;
+    if (!el.matches("input")) return false;
+    return ["checkbox", "radio", "file", "button", "submit", "hidden"].indexOf((el.type || "").toLowerCase()) < 0;
+  }
+  function scrollFieldIntoView(el) {
+    if (!el || document.activeElement !== el) return;
+    try { el.scrollIntoView({ behavior: "smooth", block: "center", inline: "nearest" }); }
+    catch (e) { el.scrollIntoView(false); }
+    // If still hidden behind the bottom nav or outside the visible viewport, nudge again.
+    setTimeout(function () {
+      if (document.activeElement !== el) return;
+      var r = el.getBoundingClientRect();
+      var vh = window.visualViewport ? window.visualViewport.height : window.innerHeight;
+      var nav = document.querySelector(".bottomnav");
+      var navH = nav && getComputedStyle(nav).display !== "none" ? nav.getBoundingClientRect().height : 0;
+      if (r.bottom > vh - navH - 8 || r.top < 8) {
+        try { el.scrollIntoView({ behavior: "smooth", block: "center" }); } catch (e) { el.scrollIntoView(false); }
+      }
+    }, 300);
+  }
+  function keyboardOpen(on) {
+    kbActive = on;
+    document.body.classList.toggle("kb-open", on);
+  }
+  document.addEventListener("focusin", function (ev) {
+    var el = ev.target;
+    if (!isField(el)) return;
+    keyboardOpen(true);
+    setTimeout(function () { scrollFieldIntoView(el); }, 250);
+  });
+  document.addEventListener("focusout", function (ev) {
+    var el = ev.target;
+    if (el && el.classList && el.classList.contains("time24")) {
+      el.value = normalizeTime(el.value);
+      el.classList.toggle("bad-time", !!el.value && !validTime(el.value));
+      if (el.closest("#trip-form")) { draft = readForm($("#trip-form")); updatePreview(); }
+    }
+    setTimeout(function () {
+      if (!isField(document.activeElement)) keyboardOpen(false);
+    }, 150);
+  });
+  if (window.visualViewport) {
+    var lastVH = window.visualViewport.height;
+    window.visualViewport.addEventListener("resize", function () {
+      var vh = window.visualViewport.height;
+      var shrunk = vh < window.innerHeight - 120;
+      if (isField(document.activeElement)) {
+        keyboardOpen(true);
+        if (vh < lastVH) scrollFieldIntoView(document.activeElement);
+      } else if (!shrunk) {
+        keyboardOpen(false);
+      }
+      lastVH = vh;
+    });
+  }
+
+  // ---------- start ----------
+  load();
+  applyZone();
+  if (location.hash === "#book") view = "book";
+  render();
+  setInterval(function () { tickClock(); if (view === "now") render(); }, 60000);
+  document.addEventListener("visibilitychange", function () { if (!document.hidden && view === "now") render(); });
+
+  if ("serviceWorker" in navigator && /^https?:$/.test(location.protocol)) {
+    window.addEventListener("load", function () { navigator.serviceWorker.register("./sw.js").catch(function () {}); });
+  }
+
+  // Debug/testing hook (read-only helpers)
+  window.RailRestCrew = { state: state, go: go, render: render };
+})();

@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en-CA">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light">
+<meta name="theme-color" content="#1b2420">
+<meta name="description" content="RailRestCrew — unofficial railroad Time Book and duty & rest calculator for Canadian running-trades crews.">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="RailRestCrew">
+<title>RailRestCrew — Time Book &amp; Rest Calculator</title>
+<script>if (/^https?:$/.test(location.protocol)) { var l = document.createElement("link"); l.rel = "manifest"; l.href = "manifest.webmanifest"; document.head.appendChild(l); }</script>
+<link rel="icon" href="icons/favicon.png" type="image/png">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <img src="icons/icon.svg" alt="" class="brand-mark" width="36" height="36">
+    <div>
+      <h1>RailRestCrew</h1>
+      <p class="tagline">Time Book · Duty &amp; Rest</p>
+      <p class="rules-badge" id="rules-badge" title="Active ruleset and time zone"></p>
+    </div>
+  </div>
+  <div class="clock" id="clock" aria-live="off"></div>
+</header>
+
+<main id="app" class="app" tabindex="-1">
+  <noscript>RailRestCrew needs JavaScript turned on.</noscript>
+</main>
+
+<nav class="bottomnav" aria-label="Main">
+  <button type="button" data-view="now"><span class="ico">◷</span>Status</button>
+  <button type="button" data-view="log" class="nav-add"><span class="ico">＋</span>Log trip</button>
+  <button type="button" data-view="book"><span class="ico">▤</span>Time Book</button>
+  <button type="button" data-view="rules"><span class="ico">☰</span>Rules</button>
+  <button type="button" data-view="settings"><span class="ico">⚙</span>Settings</button>
+</nav>
+
+<div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+<script src="tz.js"></script>
+<script src="rules.js"></script>
+<script src="engine.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

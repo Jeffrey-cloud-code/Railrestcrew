@@ -1,0 +1,54 @@
+# RailRestCrew — Time Book & Duty/Rest Calculator
+
+Unofficial, mobile-first railroad Time Book and duty & rest calculator for Canadian running-trades crews.
+Works offline, needs no account or server, and keeps every trip in the browser on the device (localStorage).
+
+## Open it
+- Online: host this folder on any static host (itch.io HTML5 upload, GitHub Pages). `index.html` is the entry file.
+- Locally: open `index.html` in a browser.
+- Phone: open the hosted link, then Add to Home Screen (iPhone) or Install app (Android) to use it like an app.
+
+## Screens
+- **Status** – live on-duty / resting / available state, Rest up at, Available (and Earliest call if a call lead is set),
+  rolling 7-day (60 h), 28-day (192 h), 14-day reference (112 h) and year-to-date (2,500 h reference) bars, reset-break tracker, warnings.
+- **Log trip** – fast phone entry: date, train/symbol, subdivision, origin → destination, tie-up terminal (home / away / remote home),
+  on-duty and off-duty times (overnight tie-ups roll to the next day automatically), next-day tick, deadhead, short claim,
+  end-of-duty reason for trips over 12 h, room-ready time away from home, rest booked, held away, miles, wage claim, notes.
+  A live preview shows duty time, rest, rest up, available, undisturbed 8 h and rolling totals before saving.
+  Leave the off-duty time blank to start an open trip; **Tie up now** on Status finishes it.
+- **Time Book** – ledger grouped by month or semi-monthly (1–15 / 16–end), search, short-claim filter, tap a trip to edit or delete,
+  CSV export, print. On phones the ledger shows as cards.
+- **Rules** – plain summary of the public Transport Canada DRPR figures used.
+- **Settings** – optional home terminal, pay estimate (hourly, per mile, or per trip; rates blank by default), reset minimum 32/36 h,
+  optional call lead, clock format, JSON backup/restore, CSV export, example trips, delete all.
+
+## Rules encoded (public Transport Canada DRPR, freight rules in force 25 May 2023)
+- 12 h maximum duty (s. 7.1); +45 min admin/briefing only (s. 7.6); deadhead/re-crew/wait (s. 7.7); emergency up to +4 h (s. 7.8).
+- Rest extension after long duty: by the time over 12 h or until 08:00, whichever extension is shorter (ss. 7.7, 7.8).
+- Rest 12 h at the home terminal (s. 8.1); 10 h away from home or at a remote home terminal (ss. 8.2, 8.3); away rest starts when the room is ready.
+- 8 h undisturbed in each rest period (s. 8.4).
+- Booked rest (agreement practice, e.g. up to 24 h at home) can delay availability, never shorten mandatory rest.
+- 60 h / 7 days and 192 h / 28 days, rolling (ss. 9.1, 9.2); reset breaks do not zero them.
+- Freight reset break: at least 32 h (36 h option) with two 8 h undisturbed periods between 22:00 and 08:00, beginning within any 7 days (s. 10.1).
+
+## Tests
+`node tests/engine.test.js`
+
+## Files
+index.html, styles.css, rules.js (DRPR engine from Canadian Crew Log), engine.js (Time Book logic), app.js (screens),
+sw.js + manifest.webmanifest (offline/install on https), icons/, tests/, screenshots/.
+
+Not affiliated with CPKC, TCRC or Transport Canada. Not an official timeslip, crew system or clearance to work.
+
+## v1.1 — Country / ruleset and time zone
+- **Settings → Country, railroad & time zone**: choose Canada — Transport Canada DRPR (default), United States — FRA Hours of Service
+  (49 USC 21103 / 49 CFR 228), or Custom / other railroad (any country) with your own max duty, home/away rest, 7-day cap,
+  28-day or monthly cap and reset-break hours. Optional railroad / employer name appears in the header and on printed / CSV Time Books.
+- **US FRA**: 12 h max on duty; 10 h off-duty rest; limbo time (waiting for / in deadhead to final release) entered per trip — rest starts
+  at final release and grows by the amount on-duty + limbo exceeds 12 h; 276 h per calendar month (progress bar); consecutive-day
+  tracker (6 consecutive start days → 48 h off at home terminal; 7 → 72 h).
+- **Time zone**: defaults to the device zone; pick a North American railroad zone, UTC, or type any IANA zone. The clock, rest-up,
+  available, earliest-call and ledger times are shown in that zone with a short label (MST, CST, EST, PST…). Trip times are stored
+  as entered wall-clock times in the selected zone; durations are true elapsed hours across daylight-saving changes.
+- Header badge shows railroad (if set), active ruleset and time-zone label.
+- Tests: `node tests/engine.test.js` and `node tests/rulesets.test.js`.
