@@ -87,14 +87,131 @@
     });
     return out;
   }
-  /** "TT (1.5h, $52.50) · FTD ($25.00)" */
+
+  function roundHours(n) { return Math.round(n * 1e6) / 1e6; }
+
+  /**
+   * Stored decimal hours -> whole hours and minutes for the Hrs / Min fields.
+   * Blank stays blank. Values round to the nearest minute (60 minutes carries).
+   */
+  function splitHours(value) {
+    if (value === "" || value == null) return { hours: "", minutes: "" };
+    var n = Number(String(value).trim().replace(",", "."));
+    if (!isFinite(n)) return { hours: "", minutes: "" };
+    var neg = n < 0;
+    var abs = Math.abs(n);
+    var h = Math.floor(abs + 1e-9);
+    var m = Math.round((abs - h) * 60);
+    if (m === 60) { h += 1; m = 0; }
+    return { hours: neg ? -h : h, minutes: m };
+  }
+
+  /**
+   * Hrs + Min entry -> decimal hours for storage, or null if both are blank
+   * or not a number. A decimal typed in Hrs (for example 1.5) still works.
+   * Minutes past 59 carry into hours. Trips keep storing this decimal so
+   * older Time Books and every rest / pay calculation stay unchanged.
+   */
+  function joinHours(hours, minutes) {
+    var hs = String(hours == null ? "" : hours).trim().replace(",", ".");
+    var ms = String(minutes == null ? "" : minutes).trim().replace(",", ".");
+    if (!hs && !ms) return null;
+    var h = hs === "" ? 0 : Number(hs);
+    var m = ms === "" ? 0 : Number(ms);
+    if (!isFinite(h) || !isFinite(m) || h < 0 || m < 0) return null;
+    var whole = Math.floor(h + 1e-9);
+    var fracMin = (h - whole) * 60;
+    var totalMin = Math.round(whole * 60 + fracMin + m);
+    return roundHours(totalMin / 60);
+  }
+
+  /** "8h 45m" or, with withDecimal, "8h 45m (8.75 hrs)" for payroll. */
+  function formatHours(hours, opts) {
+    opts = opts || {};
+    if (hours === "" || hours == null) return "—";
+    var n = Number(hours);
+    if (!isFinite(n)) return "—";
+    var pretty = R.formatDuration(n);
+    if (!opts.withDecimal) return pretty;
+    return pretty + " (" + n.toFixed(2) + " hrs)";
+  }
+
+  /** "TT (1h 30m, 1.50h, $52.50) · FTD ($25.00)" */
   function claimsText(claims) {
     return (claims || []).map(function (c) {
       var bits = [];
-      if (c.hours != null) bits.push(String(Math.round(c.hours * 100) / 100) + "h");
+      if (c.hours != null) bits.push(R.formatDuration(c.hours) + ", " + (Math.round(c.hours * 100) / 100).toFixed(2) + "h");
       if (c.amount != null) bits.push("$" + c.amount.toFixed(2));
       return (c.type || "Claim") + (bits.length ? " (" + bits.join(", ") + ")" : "");
     }).join(" · ");
+  }
+
+  var CREW_ROLES = ["Engineer", "Conductor", "Trainee/Brakeman", "Brakeman", "Pilot"];
+
+  /** Crew on a trip: [{ role, name }]. Blank names are dropped. A plain string is just a name. */
+  function normalizeCrew(list) {
+    if (typeof list === "string") {
+      list = list.split(/[,;\n]/).map(function (s) { return { role: "", name: s }; });
+    }
+    if (!Array.isArray(list)) return [];
+    return list.map(function (c) {
+      if (typeof c === "string") return { role: "", name: String(c).trim().slice(0, 80) };
+      c = c || {};
+      return {
+        role: String(c.role == null ? "" : c.role).trim().slice(0, 40),
+        name: String(c.name == null ? "" : c.name).trim().slice(0, 80)
+      };
+    }).filter(function (c) { return c.name; });
+  }
+
+  function crewText(crew) {
+    return normalizeCrew(crew).map(function (c) {
+      return c.role ? c.role + " " + c.name : c.name;
+    }).join(" · ");
+  }
+
+  /**
+   * Remembered crew names. Newly typed names (incoming) are listed first and
+   * their spelling wins. Matching is case-insensitive. Capped so the phone
+   * list stays short.
+   */
+  function mergeRoster(existing, incoming) {
+    var out = [];
+    var seen = {};
+    function add(n) {
+      n = String(n == null ? "" : n).trim().slice(0, 80);
+      if (!n) return;
+      var k = n.toLowerCase();
+      if (seen[k]) return;
+      seen[k] = true;
+      out.push(n);
+    }
+    (incoming || []).forEach(add);
+    (existing || []).forEach(add);
+    return out.slice(0, 48);
+  }
+
+  function suggestCrew(roster, query, limit) {
+    var q = String(query || "").trim().toLowerCase();
+    var out = [];
+    var cap = limit || 8;
+    (roster || []).forEach(function (n) {
+      if (out.length >= cap) return;
+      n = String(n || "").trim();
+      if (!n) return;
+      if (q && n.toLowerCase().indexOf(q) < 0) return;
+      out.push(n);
+    });
+    return out;
+  }
+
+  function crewNamesFromTrips(trips) {
+    var names = [];
+    (trips || []).forEach(function (t) {
+      if (!t || t.demo) return;
+      normalizeCrew(t.crew).forEach(function (c) { names.push(c.name); });
+    });
+    return names;
   }
 
   function normalizeTrip(e) {
@@ -109,6 +226,7 @@
       destination: String(e.destination || "").trim(),
       tieUpStation: String(e.tieUpStation || "").trim(),
       claims: normalizeClaims(e.claims),
+      crew: normalizeCrew(e.crew),
       terminalType: e.terminalType === "away" ? "away" : e.terminalType === "home-remote" ? "home-remote" : "home",
       onTime: e.onTime || (e.onDuty ? String(e.onDuty).slice(11, 16) : ""),
       offDate: e.offDate || "",
@@ -830,17 +948,21 @@
     ["Rest start", function (t, c) { return c.rest ? dt(c.rest.start) : ""; }],
     ["Rest up at", function (t, c) { return c.rest ? dt(c.rest.restUp) : ""; }],
     ["Booked rest (h)", function (t) { return t.bookedRest == null ? "" : String(t.bookedRest); }],
+    ["Booked rest (h:mm)", function (t) { return t.bookedRest == null ? "" : R.formatDuration(t.bookedRest); }],
     ["Available / earliest report", function (t, c) { return c.rest ? dt(c.rest.available) : ""; }],
     ["7-day total at tie-up", function (t, c) { return c.h7 == null ? "" : c.h7.toFixed(2); }],
     ["28-day total at tie-up", function (t, c) { return c.h28 == null ? "" : c.h28.toFixed(2); }],
     ["Deadhead", function (t) { return t.deadhead ? "Yes" : ""; }],
     ["Held away (h)", function (t) { return t.heldAway == null ? "" : String(t.heldAway); }],
+    ["Held away (h:mm)", function (t) { return t.heldAway == null ? "" : R.formatDuration(t.heldAway); }],
     ["Limbo (h)", function (t) { return t.limboHours == null ? "" : String(t.limboHours); }],
+    ["Limbo (h:mm)", function (t) { return t.limboHours == null ? "" : R.formatDuration(t.limboHours); }],
     ["Miles", function (t) { return t.miles == null ? "" : String(t.miles); }],
     ["Wage claim", function (t) { return t.wageClaim; }],
     ["Est. pay", function (t, c, s) { var p = tripPay(t, s); return p ? p.amount.toFixed(2) : ""; }],
     ["Short claim / grievance", function (t) { return t.shortClaim ? "Yes" : ""; }],
     ["Notes", function (t) { return t.notes; }],
+    ["Crew", function (t) { return crewText(t.crew); }],
     ["Claims", function (t) { return claimsText(t.claims); }]
   ];
 
@@ -854,18 +976,48 @@
   function toCSV(trips, settings) {
     setRules(resolveRules(settings || {}));
     var sorted = sortTrips(trips);
-    var lines = [];
     settings = settings || {};
+    var lines = [CSV_COLUMNS.map(function (c) { return csvCell(c[0]); }).join(",")];
     if (settings.railroad && String(settings.railroad).trim()) {
       var rsn = getRules();
-      lines.push(csvCell("RailRestCrew Time Book - " + String(settings.railroad).trim() + " - " + rsn.short + (settings.timeZone ? " - " + settings.timeZone : "")));
+      lines.unshift(csvCell("RailRestCrew Time Book - " + String(settings.railroad).trim() + " - " + rsn.short + (settings.timeZone ? " - " + settings.timeZone : "")));
     }
-    var lines = [CSV_COLUMNS.map(function (c) { return csvCell(c[0]); }).join(",")];
     sorted.forEach(function (t) {
       var c = computeTrip(t, sorted);
       lines.push(CSV_COLUMNS.map(function (col) { return csvCell(col[1](t, c, settings)); }).join(","));
     });
     return "\uFEFF" + lines.join("\r\n") + "\r\n";
+  }
+
+  /** localStorage / backup shape. Durations stay decimal hours. crewRoster is the quick-pick name list. */
+  function packBook(data) {
+    data = data || {};
+    return {
+      version: 1,
+      trips: data.trips || [],
+      settings: data.settings && typeof data.settings === "object" ? data.settings : {},
+      crewRoster: mergeRoster([], data.crewRoster || []),
+      savedAt: new Date().toISOString()
+    };
+  }
+
+  /**
+   * Read a saved Time Book or a backup wrapper. Missing crew / roster (older
+   * saves) come back empty, and names already on trips are picked up so the
+   * quick-pick list still works after an update.
+   */
+  function unpackBook(raw) {
+    var obj = raw;
+    if (typeof raw === "string") obj = JSON.parse(raw);
+    if (!obj || typeof obj !== "object") throw new Error("Could not read saved Time Book");
+    if (obj.data && typeof obj.data === "object" && Array.isArray(obj.data.trips)) obj = obj.data;
+    var trips = (obj.trips || []).map(function (t) { return normalizeTrip(t); });
+    var savedRoster = Array.isArray(obj.crewRoster) ? obj.crewRoster : [];
+    return {
+      trips: trips,
+      settings: obj.settings && typeof obj.settings === "object" ? obj.settings : {},
+      crewRoster: mergeRoster(crewNamesFromTrips(trips), savedRoster)
+    };
   }
 
   function makeBackup(data) {
@@ -876,13 +1028,14 @@
     var obj = JSON.parse(text);
     var data = obj && obj.data ? obj.data : obj;
     if (!data || !Array.isArray(data.trips)) throw new Error("This file is not a RailRestCrew backup.");
-    var trips = data.trips.map(function (t) {
+    data.trips.forEach(function (t) {
       if (!t || typeof t !== "object") throw new Error("A trip entry is invalid.");
-      var n = normalizeTrip(t);
-      if (!n.onDuty) throw new Error("A trip is missing its date or on-duty time.");
-      return n;
     });
-    return { trips: trips, settings: data.settings && typeof data.settings === "object" ? data.settings : {} };
+    var unpacked = unpackBook(data);
+    unpacked.trips.forEach(function (n) {
+      if (!n.onDuty) throw new Error("A trip is missing its date or on-duty time.");
+    });
+    return unpacked;
   }
 
   function groupKey(trip, mode) {
@@ -913,6 +1066,17 @@
     normalizeClaims: normalizeClaims,
     claimsTotals: claimsTotals,
     claimsText: claimsText,
+    splitHours: splitHours,
+    joinHours: joinHours,
+    formatHours: formatHours,
+    CREW_ROLES: CREW_ROLES,
+    normalizeCrew: normalizeCrew,
+    crewText: crewText,
+    mergeRoster: mergeRoster,
+    suggestCrew: suggestCrew,
+    crewNamesFromTrips: crewNamesFromTrips,
+    packBook: packBook,
+    unpackBook: unpackBook,
     tripRest: tripRest,
     computeTrip: computeTrip,
     rollingAt: rollingAt,
