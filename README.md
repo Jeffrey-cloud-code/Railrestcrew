@@ -6,14 +6,15 @@ Works offline, needs no account or server, and keeps every trip in the browser o
 ## Open it
 - Online: host this folder on any static host (itch.io HTML5 upload, GitHub Pages). `index.html` is the entry file.
 - Locally: open `index.html` in a browser.
-- Phone: open the hosted link, then Add to Home Screen (iPhone) or Install app (Android) to use it like an app.
+- Phone: open the hosted link. Use **Install** in the header, or the install banner: Android Chrome can install in one tap; iPhone Safari is Share → Add to Home Screen. It then opens like an app and works offline.
 
 ## Screens
 - **Status** – live on-duty / resting / available state, Rest up at, Available (and Earliest call if a call lead is set),
   rolling 7-day (60 h), 28-day (192 h), 14-day reference (112 h) and year-to-date (2,500 h reference) bars, reset-break tracker, warnings.
 - **Log trip** – fast phone entry: date, train/symbol, subdivision, origin → destination, tie-up terminal (home / away / remote home),
   on-duty and off-duty times (overnight tie-ups roll to the next day automatically), next-day tick, deadhead, short claim,
-  end-of-duty reason for trips over 12 h, room-ready time away from home, rest booked, held away, miles, wage claim, notes.
+  end-of-duty reason for trips over 12 h, room-ready time away from home, rest booked and held away as hours and minutes
+  (stored as decimal hours, same as before), optional crew members with remembered names, miles, wage claim, notes.
   A live preview shows duty time, rest, rest up, available, undisturbed 8 h and rolling totals before saving.
   Leave the off-duty time blank to start an open trip; **Tie up now** on Status finishes it.
 - **Time Book** – ledger grouped by month or semi-monthly (1–15 / 16–end), search, short-claim filter, tap a trip to edit or delete,
@@ -32,11 +33,11 @@ Works offline, needs no account or server, and keeps every trip in the browser o
 - Freight reset break: at least 32 h (36 h option) with two 8 h undisturbed periods between 22:00 and 08:00, beginning within any 7 days (s. 10.1).
 
 ## Tests
-`node tests/engine.test.js`
+`node tests/ux.test.js`
 
 ## Files
 index.html, styles.css, rules.js (DRPR engine from Canadian Crew Log), engine.js (Time Book logic), app.js (screens),
-sw.js + manifest.webmanifest (offline/install on https), icons/, tests/, screenshots/.
+sw.js + manifest.webmanifest (offline/install on https), install.js (Add to Home Screen helper), icons/, tests/, screenshots/.
 
 Not affiliated with CPKC, TCRC or Transport Canada. Not an official timeslip, crew system or clearance to work.
 
@@ -51,7 +52,12 @@ Not affiliated with CPKC, TCRC or Transport Canada. Not an official timeslip, cr
   available, earliest-call and ledger times are shown in that zone with a short label (MST, CST, EST, PST…). Trip times are stored
   as entered wall-clock times in the selected zone; durations are true elapsed hours across daylight-saving changes.
 - Header badge shows railroad (if set), active ruleset and time-zone label.
-- Tests: `node tests/engine.test.js` and `node tests/rulesets.test.js`.
+- Tests: `node tests/ux.test.js`.
+
+## v1.9 — Hours & minutes, crew, install
+- Durations (rest booked, held away, limbo, claim hours, custom rule hours, pay-stub hours) are entered as **Hrs** and **Min**. The Time Book still stores decimal hours, so older trips, rest math, and backups stay the same. Screens show `8h 45m` plus the decimal when it helps payroll.
+- Optional **Crew members** on each trip (Engineer, Conductor, Trainee/Brakeman, or any role). Names are remembered on this device for tap-to-fill. They show on the trip card, in search, in print, and in the CSV.
+- **Install** in the header, a dismissible banner, and a Settings guide: one-tap install when the browser offers it, two-step Add to Home Screen on iPhone Safari, and a short tip on a computer. Hidden when the app is already installed. Dismissal is remembered on this device.
 
 ## License & Copyright
 

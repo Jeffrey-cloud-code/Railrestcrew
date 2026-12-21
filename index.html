@@ -7,6 +7,8 @@
 <meta name="theme-color" content="#1b2420">
 <meta name="description" content="RailRestCrew — unofficial railroad Time Book and duty & rest calculator for Canadian running-trades crews.">
 <meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
 <meta name="apple-mobile-web-app-title" content="RailRestCrew">
 <title>RailRestCrew — Time Book &amp; Rest Calculator</title>
 <script>if (/^https?:$/.test(location.protocol)) { var l = document.createElement("link"); l.rel = "manifest"; l.href = "manifest.webmanifest"; document.head.appendChild(l); }</script>
@@ -24,8 +26,13 @@
       <p class="rules-badge" id="rules-badge" title="Active ruleset and time zone"></p>
     </div>
   </div>
-  <div class="clock" id="clock" aria-live="off"></div>
+  <div class="top-actions">
+    <button type="button" class="install-menu" id="install-menu" data-action="install-open" hidden aria-label="Install app or add to Home Screen">Install</button>
+    <div class="clock" id="clock" aria-live="off"></div>
+  </div>
 </header>
+
+<div id="install-banner" class="install-banner" role="region" aria-label="Install app" hidden></div>
 
 <main id="app" class="app" tabindex="-1">
   <noscript>RailRestCrew needs JavaScript turned on.</noscript>
@@ -40,10 +47,12 @@
 </nav>
 
 <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+<div id="install-modal" class="modal-back" hidden></div>
 
 <script src="tz.js"></script>
 <script src="rules.js"></script>
 <script src="engine.js"></script>
+<script src="install.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

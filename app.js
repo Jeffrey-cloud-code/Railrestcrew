@@ -1,7 +1,7 @@
 /* RailRestCrew UI. All data stays in this browser (localStorage). */
 (function () {
   "use strict";
-  var E = window.RRC, R = window.CrewRules, TZ = window.RRCTZ;
+  var E = window.RRC, R = window.CrewRules, TZ = window.RRCTZ, I = window.RRCInstall;
   var KEY = "railrestcrew.v1";
   var DEFAULT_SETTINGS = {
     homeTerminal: "", payMode: "hourly", hourlyRate: "", mileRate: "", tripRate: "", basicDayRate: "",
@@ -12,7 +12,8 @@
   };
   var RAILROAD_OPTIONS = ["CPKC", "CN", "BNSF", "Union Pacific (UP)", "CSX", "Norfolk Southern (NS)", "VIA Rail", "Amtrak"];
 
-  var state = { trips: [], settings: Object.assign({}, DEFAULT_SETTINGS) };
+  var state = { trips: [], settings: Object.assign({}, DEFAULT_SETTINGS), crewRoster: [] };
+  var deferredInstall = null;
   var view = "now";
   var editingId = null;
   var filters = { q: "", shortOnly: false };
@@ -23,15 +24,16 @@
     try {
       var raw = localStorage.getItem(KEY);
       if (!raw) return;
-      var obj = JSON.parse(raw);
-      state.trips = (obj.trips || []).map(function (t) { return E.normalizeTrip(t); });
+      var obj = E.unpackBook(raw);
+      state.trips = obj.trips;
       state.settings = Object.assign({}, DEFAULT_SETTINGS, obj.settings || {});
       state.settings.clock24 = true;
+      state.crewRoster = obj.crewRoster || [];
     } catch (e) { console.warn("Could not read saved Time Book", e); }
   }
   function save() {
     try {
-      localStorage.setItem(KEY, JSON.stringify({ version: 1, trips: state.trips, settings: state.settings, savedAt: new Date().toISOString() }));
+      localStorage.setItem(KEY, JSON.stringify(E.packBook({ trips: state.trips, settings: state.settings, crewRoster: state.crewRoster })));
       return true;
     } catch (e) { toast("Could not save — storage may be full or blocked."); return false; }
   }
@@ -84,7 +86,7 @@
   }
   function tripHoursText(h) {
     if (h == null || isNaN(h)) return "—";
-    return dur(h) + " (" + h.toFixed(2) + " hrs)";
+    return E.formatHours(h, { withDecimal: true });
   }
   function hoursWorkedCard(compact) {
     var w = E.hoursWorked(state.trips, nowZ());
@@ -300,7 +302,7 @@
     var tot = E.claimsTotals(E.normalizeClaims(rows));
     if (!tot.anyHours && !tot.anyAmount) return "";
     var bits = [];
-    if (tot.anyHours) bits.push((Math.round(tot.hours * 100) / 100) + " h");
+    if (tot.anyHours) bits.push(E.formatHours(tot.hours, { withDecimal: true }));
     if (tot.anyAmount) bits.push("$" + tot.amount.toFixed(2));
     return "Claims total: " + bits.join(" · ");
   }
@@ -309,7 +311,7 @@
       '<div class="claim-no">Claim ' + (i + 1) + '</div>' +
       '<div class="claim-fields">' +
         '<div class="field"><label>Claim type</label><input type="text" data-claim="type" value="' + esc(c.type) + '" placeholder="e.g. TT" autocomplete="off"></div>' +
-        '<div class="field"><label>Hours</label><input type="number" data-claim="hours" step="0.25" min="0" inputmode="decimal" value="' + esc(c.hours) + '" placeholder="e.g. 1.5"></div>' +
+        '<div class="field"><label>Hours</label>' + hmInput("claim" + i, c.hours, { claim: true, compact: true, label: "Claim " + (i + 1) + " hours" }) + '</div>' +
         '<div class="field"><label>Amount ($)</label><input type="number" data-claim="amount" step="0.01" min="0" inputmode="decimal" value="' + esc(c.amount) + '" placeholder="e.g. 50.00"></div>' +
       '</div>' +
       '<button type="button" class="claim-remove" data-action="claim-remove" data-claim-remove="' + i + '" aria-label="Remove claim ' + (i + 1) + '" title="Remove claim">×</button>' +
@@ -331,6 +333,11 @@
     box.textContent = sub; box.hidden = !sub;
   }
 
+  function crewLine(t) {
+    var text = E.crewText(t && t.crew);
+    return text ? '<div class="r2 crew-line"><span>Crew: ' + esc(text) + '</span></div>' : "";
+  }
+
   function tripCard(t, compact) {
     E.setRules(rules());
     var c = E.computeTrip(t, state.trips);
@@ -342,7 +349,7 @@
       '<div class="r2"><span class="mono">' + esc(t.onTime) + ' → ' + (t.offTime ? esc(t.offTime) + (t.overnight ? " (+1)" : "") : "…") + '</span>' +
       (route ? '<span>' + esc(route) + '</span>' : '') + '<span class="muted">Tied up: ' + termLabel(t.terminalType) + '</span>' +
       (t.tieUpStation ? '<span>Tie-up station: <b>' + esc(t.tieUpStation) + '</b></span>' : '') + '</div>' +
-      claimsLine(t) +
+      claimsLine(t) + crewLine(t) +
       (c.rest ? '<div class="r3"><span>Rest up <span class="mono">' + clock(c.rest.restUp) + '</span></span>' +
         (c.rest.bookedApplied ? '<span>Available <span class="mono">' + clock(c.rest.available) + '</span></span>' : '') +
         (c.h7 != null && !compact ? '<span>7d ' + c.h7.toFixed(1) + 'h · 28d ' + c.h28.toFixed(1) + 'h</span>' : '') +
@@ -352,6 +359,7 @@
   }
 
   var pendingDelete = null; // { id, where: "card" | "form" }
+  var crewFocus = null;
   function cardActions(t) {
     var id = esc(t.id);
     if (pendingDelete && pendingDelete.where === "card" && pendingDelete.id === t.id) {
@@ -386,7 +394,135 @@
     var now = new Date();
     return { date: todayStr(now), train: "", subdivision: "", origin: state.settings.homeTerminal || "", destination: "", terminalType: "home",
       onTime: "", offTime: "", nextDay: false, endReason: "released", roomReadyTime: "", bookedRest: "", deadhead: false,
-      heldAway: "", miles: "", wageClaim: "", payAmount: "", shortClaim: false, notes: "", claims: [] };
+      heldAway: "", miles: "", wageClaim: "", payAmount: "", shortClaim: false, notes: "", claims: [], crew: [] };
+  }
+
+  function hmInput(name, decimal, opts) {
+    opts = opts || {};
+    var p = E.splitHours(decimal);
+    var hVal = p.hours === "" ? "" : String(p.hours);
+    var mVal = p.minutes === "" ? "" : String(p.minutes);
+    var stored = (p.hours === "" && p.minutes === "") ? "" : String(Number(decimal));
+    if (stored === "NaN") stored = "";
+    var equiv = stored === "" ? "" : E.formatHours(Number(stored), { withDecimal: true });
+    var label = opts.label || "Duration";
+    var hidden = opts.claim
+      ? '<input type="hidden" data-claim="hours" value="' + esc(stored) + '">'
+      : '<input type="hidden" name="' + name + '" id="' + name + '" value="' + esc(stored) + '">';
+    return '<div class="hm' + (opts.compact ? " hm-compact" : "") + '" data-hm="' + esc(name) + '" role="group" aria-label="' + esc(label) + '">' +
+      '<div class="hm-row">' +
+        '<label class="hm-part"><span class="hm-tag">Hrs</span>' +
+          '<input type="text" inputmode="decimal" autocomplete="off" enterkeyhint="next" data-hm-part="h" id="' + name + 'H" aria-label="' + esc(label) + ' hours" value="' + esc(hVal) + '" placeholder="0">' +
+        '</label>' +
+        '<label class="hm-part"><span class="hm-tag">Min</span>' +
+          '<input type="text" inputmode="numeric" autocomplete="off" enterkeyhint="next" data-hm-part="m" id="' + name + 'M" aria-label="' + esc(label) + ' minutes" value="' + esc(mVal) + '" placeholder="0">' +
+        '</label>' +
+      '</div>' + hidden +
+      '<span class="hm-equiv" data-hm-equiv>' + esc(equiv) + '</span></div>';
+  }
+  function hmField(name, label, decimal, hint, opts) {
+    opts = opts || {};
+    return '<div class="field' + (opts.full ? " full" : "") + '"><label for="' + name + 'H">' + label + '</label>' +
+      hmInput(name, decimal, { label: label }) + (hint ? '<span class="hint">' + hint + '</span>' : '') + '</div>';
+  }
+  function syncHm(box) {
+    if (!box) return null;
+    var h = box.querySelector('[data-hm-part="h"]');
+    var m = box.querySelector('[data-hm-part="m"]');
+    var hid = box.querySelector('input[type="hidden"]');
+    var eq = box.querySelector("[data-hm-equiv]");
+    if (!h || !m || !hid) return null;
+    var val = E.joinHours(h.value, m.value);
+    var typed = !!(String(h.value).trim() || String(m.value).trim());
+    hid.value = val == null ? "" : String(val);
+    if (eq) eq.textContent = val == null ? (typed ? "Use numbers, like 8 hrs and 45 min" : "") : E.formatHours(val, { withDecimal: true });
+    return val;
+  }
+  function commitHm(box) {
+    var val = syncHm(box);
+    if (val == null || !box) return;
+    var h = box.querySelector('[data-hm-part="h"]');
+    var m = box.querySelector('[data-hm-part="m"]');
+    if (!h || !m) return;
+    var hs = String(h.value).trim().replace(",", ".");
+    var ms = String(m.value).trim().replace(",", ".");
+    var hNum = hs === "" ? 0 : Number(hs);
+    var mNum = ms === "" ? 0 : Number(ms);
+    var decimalHours = hs !== "" && isFinite(hNum) && Math.abs(hNum - Math.floor(hNum + 1e-9)) > 1e-6;
+    var overflowMin = ms !== "" && isFinite(mNum) && mNum >= 60;
+    if (!decimalHours && !overflowMin) return;
+    var p = E.splitHours(val);
+    h.value = String(p.hours);
+    m.value = String(p.minutes);
+  }
+  function syncAllHm(root) { $all("[data-hm]", root || document).forEach(syncHm); }
+
+  function crewRowsFor(d) {
+    var rows = Array.isArray(d.crew) ? d.crew.map(function (c) {
+      c = c || {};
+      return { role: c.role == null ? "" : String(c.role), name: c.name == null ? "" : String(c.name) };
+    }) : [];
+    if (!rows.length) {
+      return [
+        { role: "Engineer", name: "" },
+        { role: "Conductor", name: "" },
+        { role: "Trainee/Brakeman", name: "" }
+      ];
+    }
+    return rows;
+  }
+  function crewRoleOptions(role) {
+    var known = E.CREW_ROLES;
+    var other = !!(role && known.indexOf(role) < 0);
+    return '<option value="">Role</option>' + known.map(function (r) {
+      return '<option value="' + esc(r) + '"' + (!other && role === r ? " selected" : "") + '>' + esc(r) + '</option>';
+    }).join("") + '<option value="__other"' + (other ? " selected" : "") + '>Other…</option>';
+  }
+  function crewRowHtml(c, i) {
+    var other = !!(c.role && E.CREW_ROLES.indexOf(c.role) < 0);
+    return '<div class="crew-row">' +
+      '<div class="field"><label for="crew-role-' + i + '">Role</label><select id="crew-role-' + i + '" data-crew="role">' + crewRoleOptions(c.role) + '</select>' +
+      '<input type="text" data-crew="roleCustom" value="' + esc(other ? c.role : "") + '" placeholder="Custom role" aria-label="Custom role"' + (other ? "" : " hidden") + '></div>' +
+      '<div class="field"><label for="crew-name-' + i + '">Name</label><input type="text" id="crew-name-' + i + '" data-crew="name" value="' + esc(c.name) + '" placeholder="Name" autocomplete="off" list="crew-names" enterkeyhint="next"></div>' +
+      '<button type="button" class="crew-remove" data-action="crew-remove" data-crew-remove="' + i + '" aria-label="Remove crew member ' + (i + 1) + '" title="Remove">×</button></div>';
+  }
+  function crewSection(d) {
+    var rows = crewRowsFor(d);
+    var list = (state.crewRoster || []).map(function (n) { return '<option value="' + esc(n) + '"></option>'; }).join("");
+    return '<div class="crew-section"><h3>Crew members <span class="muted">· optional</span></h3>' +
+      '<p class="hint" style="margin:0">Who you were called with. Names stay on this phone and show up as quick picks next time.</p>' +
+      '<div id="crew-rows">' + rows.map(crewRowHtml).join("") + '</div>' +
+      '<div class="crew-suggest" id="crew-suggest" hidden></div>' +
+      '<div class="actions" style="margin-top:8px"><button type="button" class="btn secondary small" data-action="crew-add">+ Add crew member</button></div>' +
+      '<datalist id="crew-names">' + list + '</datalist></div>';
+  }
+  function readCrew(form) {
+    return $all(".crew-row", form).map(function (row) {
+      var sel = row.querySelector('[data-crew="role"]');
+      var custom = row.querySelector('[data-crew="roleCustom"]');
+      var name = row.querySelector('[data-crew="name"]');
+      var role = sel ? sel.value : "";
+      if (role === "__other") role = custom ? custom.value.trim() : "";
+      return { role: role, name: name ? name.value : "" };
+    });
+  }
+  function paintCrewSuggest() {
+    var box = document.getElementById("crew-suggest");
+    if (!box) return;
+    var ae = document.activeElement;
+    var q = ae && ae.getAttribute && ae.getAttribute("data-crew") === "name" ? ae.value : "";
+    var used = {};
+    $all('#crew-rows [data-crew="name"]').forEach(function (el) {
+      if (el === ae) return;
+      var v = el.value.trim().toLowerCase();
+      if (v) used[v] = true;
+    });
+    var names = E.suggestCrew(state.crewRoster, q).filter(function (n) { return !used[String(n).toLowerCase()]; });
+    if (!names.length) { box.hidden = true; box.innerHTML = ""; return; }
+    box.hidden = false;
+    box.innerHTML = '<span class="hint">Tap a name:</span>' + names.map(function (n) {
+      return '<button type="button" class="crew-chip" data-action="crew-fill" data-name="' + esc(n) + '">' + esc(n) + '</button>';
+    }).join("");
   }
 
   function renderLog() {
@@ -395,7 +531,7 @@
     var rset = rules();
     function v(k) { return esc(d[k] == null ? "" : d[k]); }
     var h = '<form id="trip-form" class="card" novalidate autocomplete="off"><h2>' + (editing ? "Edit trip" : "Log a trip") + '</h2>' +
-      '<p class="small muted" style="margin:-4px 0 10px">Enter times in ' + esc(TZ ? TZ.getZone().replace(/_/g, " ") : "local time") + ' (' + esc(zoneAbbr()) + ').</p>' +
+      '<p class="small muted" style="margin:-4px 0 10px">Enter times in ' + esc(TZ ? TZ.getZone().replace(/_/g, " ") : "local time") + ' (' + esc(zoneAbbr()) + '). Durations are hours and minutes — the decimal is worked out for you.</p>' +
       '<div class="grid">' +
       field("date", "Date (on duty)", '<input type="date" id="date" name="date" value="' + v("date") + '" required>') +
       field("train", "Train ID / symbol", '<input type="text" id="train" name="train" value="' + v("train") + '" placeholder="e.g. 101-18">') +
@@ -403,6 +539,7 @@
       field("tieUpStation", "Tie-up station", '<input type="text" id="tieUpStation" name="tieUpStation" value="' + v("tieUpStation") + '" placeholder="e.g. Kamloops / Alyth Yard">') +
       field("origin", "Origin", '<input type="text" id="origin" name="origin" value="' + v("origin") + '">') +
       field("destination", "Destination", '<input type="text" id="destination" name="destination" value="' + v("destination") + '">') +
+      crewSection(d) +
       '<div class="field full"><span class="lbl">Rest location (Home terminal vs. AFHT)</span><div class="seg" id="term-seg">' +
         [["home", "Home terminal"], ["away", "AFHT (Away-from-home terminal)"], ["home-remote", "Remote home"]].map(function (o) {
           return '<button type="button" data-term="' + o[0] + '" class="' + (d.terminalType === o[0] ? "on" : "") + '">' + o[1] + '</button>';
@@ -416,10 +553,10 @@
         [["released", "Released normally"], ["admin", "Paperwork / briefing next crew (up to +45 min)"], ["deadhead", "Deadhead / re-crew / wait for a ride"], ["emergency", "Emergency (up to +4 h)"]].map(function (o) {
           return '<option value="' + o[0] + '"' + (d.endReason === o[0] ? " selected" : "") + '>' + o[1] + '</option>';
         }).join("") + '</select></div>' : '') +
-      (rset.id === "us" ? field("limboHours", "Limbo time (hours)", '<input type="number" id="limboHours" name="limboHours" step="0.25" min="0" inputmode="decimal" value="' + v("limboHours") + '">', "Waiting for / in deadhead to final release after off duty. Rest starts at final release.") : '') +
+      (rset.id === "us" ? hmField("limboHours", "Limbo time", d.limboHours, "Waiting for / in deadhead to final release after off duty. Rest starts at final release.") : '') +
       '<div class="field away-only" ' + (d.terminalType === "away" ? "" : "hidden") + '><label for="roomReadyTime">Room ready at AFHT rest (optional)</label>' + timeInput("roomReadyTime", v("roomReadyTime"), "02:15") + '<span class="hint">AFHT rest starts when the room is available.</span></div>' +
-      field("bookedRest", "Rest booked (total hours)", '<input type="number" id="bookedRest" name="bookedRest" step="0.5" min="0" max="72" inputmode="decimal" value="' + v("bookedRest") + '" placeholder="e.g. 24">', "Optional. e.g. booked 24 h at home.") +
-      field("heldAway", "Held away (hours)", '<input type="number" id="heldAway" name="heldAway" step="0.25" min="0" inputmode="decimal" value="' + v("heldAway") + '">') +
+      hmField("bookedRest", "Rest booked", d.bookedRest, "Optional. For example 24 hrs 0 min at home. Booked rest can make you available later, never earlier.") +
+      hmField("heldAway", "Held away", d.heldAway, "Time held away from home, in hours and minutes.") +
       field("miles", "Miles", '<input type="number" id="miles" name="miles" step="0.1" min="0" inputmode="decimal" value="' + v("miles") + '">') +
       field("payAmount", "Wage claim amount ($)", '<input type="number" id="payAmount" name="payAmount" step="0.01" min="0" inputmode="decimal" value="' + v("payAmount") + '" placeholder="optional">') +
       field("wageClaim", "Wage claim / timeslip note", '<input type="text" id="wageClaim" name="wageClaim" value="' + v("wageClaim") + '" placeholder="claim #, arbitrary, etc.">', null, true) +
@@ -439,12 +576,14 @@
   }
 
   function readForm(form) {
+    syncAllHm(form);
     var f = new FormData(form);
     var o = {};
     ["date", "train", "subdivision", "origin", "destination", "tieUpStation", "terminalType", "onTime", "offTime", "endReason", "roomReadyTime", "bookedRest", "heldAway", "limboHours", "miles", "wageClaim", "payAmount", "notes"].forEach(function (k) { o[k] = f.get(k) || ""; });
     ["nextDay", "deadhead", "shortClaim"].forEach(function (k) { o[k] = f.get(k) === "on"; });
     ["onTime", "offTime", "roomReadyTime"].forEach(function (k) { if (o[k]) o[k] = normalizeTime(o[k]) || o[k]; });
     o.claims = readClaims(form);
+    o.crew = readCrew(form);
     return o;
   }
 
@@ -464,9 +603,9 @@
     var pay = E.tripPay(t, state.settings);
     var rows = [
       ["Trip hours", tripHoursText(c.dutyHours) + (t.overnight ? " (overnight, tied up " + t.offDate + ")" : "")],
-      ["Rest start", clock(c.rest.start) + " · " + termLabel(t.terminalType) + " " + c.rest.baseHours + " h" + (c.rest.extension.applied ? " + " + dur(c.rest.extension.hours) + " extension" : "") + (t.limboHours && rules().id === "us" ? " (after " + t.limboHours + " h limbo)" : "")],
+      ["Rest start", clock(c.rest.start) + " · " + termLabel(t.terminalType) + " " + dur(c.rest.baseHours) + (c.rest.extension.applied ? " + " + dur(c.rest.extension.hours) + " extension" : "") + (t.limboHours && rules().id === "us" ? " (after " + dur(t.limboHours) + " limbo)" : "")],
       ["Rest up at", clock(c.rest.restUp)],
-      ["Available", clock(c.rest.available) + (c.rest.bookedApplied ? " (booked " + t.bookedRest + " h)" : "")],
+      ["Available", clock(c.rest.available) + (c.rest.bookedApplied ? " (booked " + dur(t.bookedRest) + ")" : "")],
       ["Undisturbed 8 h", clock(c.rest.undisturbed.start) + " – " + clock(c.rest.undisturbed.end)],
     ];
     var rr = rules();
@@ -479,6 +618,8 @@
       rows.push(["28-day total at tie-up", c.h28.toFixed(1) + " / " + (rr.id === "custom" ? rr.cap28 : 192) + " h"]);
     }
     if (pay) rows.push(["Est. pay", money(pay.amount)]);
+    var crewPretty = E.crewText(t.crew);
+    if (crewPretty) rows.push(["Crew", crewPretty]);
     box.innerHTML = '<dl>' + rows.map(function (r) { return '<dt>' + r[0] + '</dt><dd>' + esc(r[1]) + '</dd>'; }).join("") + '</dl>' +
       c.flags.map(function (f) { return '<div class="notice ' + (f.level === "block" ? "block" : f.level === "info" ? "info" : "") + '" style="margin:8px 0 0">' + esc(f.text) + '</div>'; }).join("") +
       (rules().id !== "us" && c.h7 > (rules().id === "custom" ? rules().cap7 : 60) ? '<div class="notice block" style="margin:8px 0 0">7-day total is over 60 h.</div>' : '') +
@@ -512,6 +653,9 @@
     if (overlap && !confirm("This trip overlaps another trip in your Time Book. Save it anyway?")) return;
     if (editingId) state.trips = state.trips.map(function (x) { return x.id === editingId ? t : x; });
     else state.trips.push(t);
+    if (!t.demo && t.crew && t.crew.length) {
+      state.crewRoster = E.mergeRoster(state.crewRoster, t.crew.map(function (c) { return c.name; }));
+    }
     save();
     toast(editingId ? "Trip updated" : "Trip saved to your Time Book");
     editingId = null; draft = null;
@@ -523,7 +667,7 @@
     if (filters.shortOnly && !t.shortClaim) return false;
     var q = filters.q.trim().toLowerCase();
     if (!q) return true;
-    return [t.date, t.train, t.subdivision, t.origin, t.destination, t.tieUpStation, t.notes, t.wageClaim, termLabel(t.terminalType)].concat((t.claims || []).map(function (c) { return c.type; })).join(" ").toLowerCase().indexOf(q) >= 0;
+    return [t.date, t.train, t.subdivision, t.origin, t.destination, t.tieUpStation, t.notes, t.wageClaim, termLabel(t.terminalType), E.crewText(t.crew)].concat((t.claims || []).map(function (c) { return c.type; })).concat((t.crew || []).map(function (c) { return (c.role || "") + " " + (c.name || ""); })).join(" ").toLowerCase().indexOf(q) >= 0;
   }
 
   function renderBook() {
@@ -533,7 +677,7 @@
     var rrName = (state.settings.railroad || "").trim();
     var h = '<div class="print-head">RailRestCrew Time Book' + (rrName ? " · " + esc(rrName) : "") + " · " + (rrName ? rulesetBadge().replace(/^.*? · /, "") : rulesetBadge()) + '</div>' +
       '<div class="card"><h2>Time Book' + (rrName ? ' <span class="muted small">· ' + esc(rrName) + '</span>' : "") + '</h2>' +
-      '<div class="toolbar"><input type="search" id="search" placeholder="Search train, place, notes…" value="' + esc(filters.q) + '" aria-label="Search trips">' +
+      '<div class="toolbar"><input type="search" id="search" placeholder="Search train, place, crew, notes…" value="' + esc(filters.q) + '" aria-label="Search trips">' +
       '<select id="groupMode" aria-label="Group by"><option value="month"' + (mode === "month" ? " selected" : "") + '>By month</option><option value="half"' + (mode === "half" ? " selected" : "") + '>Semi-monthly (1–15 / 16–end)</option></select>' +
       '<label class="check"><input type="checkbox" id="shortOnly"' + (filters.shortOnly ? " checked" : "") + '> Short claims</label></div>' +
       '<div class="actions no-print" style="margin-top:0"><button class="btn small" data-view="log">＋ Log trip</button>' +
@@ -556,7 +700,7 @@
       g.forEach(function (t) {
         var c = E.computeTrip(t, all);
         var p = E.tripPay(t, state.settings);
-        var notes = [t.deadhead ? "DH" : "", t.heldAway != null ? "HA " + t.heldAway + "h" : "", t.wageClaim, t.notes].filter(Boolean).join(" · ");
+        var notes = [t.deadhead ? "DH" : "", t.heldAway != null ? "HA " + dur(t.heldAway) : "", t.wageClaim, t.notes].filter(Boolean).join(" · ");
         h += '<tr class="' + (t.shortClaim ? "short" : "") + (t.offDuty ? "" : " open") + '" data-edit="' + esc(t.id) + '">' +
           '<td class="mono">' + esc(t.date.slice(5)) + (t.shortClaim ? ' <span class="tag">SHORT</span>' : '') + demoTag(t) + '</td>' +
           '<td>' + esc(t.train) + (t.subdivision ? '<div class="flags">' + esc(t.subdivision) + '</div>' : '') + '</td>' +
@@ -567,12 +711,12 @@
           '<td class="n">' + (c.dutyHours != null ? dur(c.dutyHours) : "open") + '</td>' +
           '<td class="mono">' + (c.rest ? clock(c.rest.restUp) : "—") + (c.rest && c.rest.extension.applied ? ' <span class="flags">ext.</span>' : '') + '</td>' +
           '<td class="mono">' + (c.rest ? clock(c.rest.available) : "—") + '</td>' +
-          '<td class="n">' + (t.bookedRest != null ? t.bookedRest : "") + '</td>' +
+          '<td class="n"' + (t.bookedRest != null ? ' title="' + esc(E.formatHours(t.bookedRest, { withDecimal: true })) + '"' : "") + '>' + (t.bookedRest != null ? dur(t.bookedRest) : "") + '</td>' +
           '<td class="n"' + (c.h7 > 60 ? ' style="color:#b23a2e;font-weight:700"' : '') + '>' + (c.h7 != null ? c.h7.toFixed(1) : "") + '</td>' +
           '<td class="n"' + (c.h28 > 192 ? ' style="color:#b23a2e;font-weight:700"' : '') + '>' + (c.h28 != null ? c.h28.toFixed(1) : "") + '</td>' +
           '<td class="n">' + (t.miles != null ? t.miles : "") + '</td>' +
           (showPay ? '<td class="n">' + (p ? money(p.amount) : "") + '</td>' : '') +
-          '<td>' + esc(notes) + (t.claims && t.claims.length ? '<div class="flags claims-cell">Claims: ' + esc(E.claimsText(t.claims)) + '</div>' : '') + (c.flags.length ? '<div class="flags">' + esc(c.flags.map(flagLabel).join(", ")) + '</div>' : '') + '</td>' + '<td class="row-actions no-print">' + rowActions(t) + '</td></tr>';
+          '<td>' + esc(notes) + (t.crew && t.crew.length ? '<div class="flags">Crew: ' + esc(E.crewText(t.crew)) + '</div>' : '') + (t.claims && t.claims.length ? '<div class="flags claims-cell">Claims: ' + esc(E.claimsText(t.claims)) + '</div>' : '') + (c.flags.length ? '<div class="flags">' + esc(c.flags.map(flagLabel).join(", ")) + '</div>' : '') + '</td>' + '<td class="row-actions no-print">' + rowActions(t) + '</td></tr>';
       });
       h += '</tbody></table></div>';
       h += '<div class="ledger-cards">' + g.slice().reverse().map(function (t) { return tripCard(t); }).join("") + '</div></section>';
@@ -656,13 +800,13 @@
       '<div class="field full"><label for="timeZoneCustom">Or type any IANA time zone</label><input type="text" id="timeZoneCustom" name="timeZoneCustom" placeholder="e.g. Europe/London, Australia/Perth"><span class="hint" id="tz-hint">Active: ' + esc(TZ.getZone()) + ' (' + esc(zoneAbbr()) + '). All times you enter and see are in this zone.</span></div>' +
       '<div class="custom-only field full" id="custom-fields"' + (rsid === "custom" ? "" : " hidden") + '><div class="grid">' +
         field("customCountry", "Country / railroad label", '<input type="text" id="customCountry" name="customCountry" value="' + v("customCountry") + '" placeholder="e.g. Australia">') +
-        field("customMaxDuty", "Max duty hours", '<input type="number" step="0.25" min="1" max="24" inputmode="decimal" id="customMaxDuty" name="customMaxDuty" value="' + v("customMaxDuty") + '" placeholder="12">') +
-        field("customRestHome", "Home rest hours", '<input type="number" step="0.25" min="1" max="72" inputmode="decimal" id="customRestHome" name="customRestHome" value="' + v("customRestHome") + '" placeholder="12">') +
-        field("customRestAway", "Away rest hours", '<input type="number" step="0.25" min="1" max="72" inputmode="decimal" id="customRestAway" name="customRestAway" value="' + v("customRestAway") + '" placeholder="10">') +
-        field("customCap7", "Rolling 7-day cap (h)", '<input type="number" step="1" min="1" inputmode="decimal" id="customCap7" name="customCap7" value="' + v("customCap7") + '" placeholder="60">') +
+        hmField("customMaxDuty", "Max duty", s.customMaxDuty, "Blank uses 12 hours.") +
+        hmField("customRestHome", "Home rest", s.customRestHome, "Blank uses 12 hours.") +
+        hmField("customRestAway", "Away rest", s.customRestAway, "Blank uses 10 hours.") +
+        hmField("customCap7", "Rolling 7-day cap", s.customCap7, "Blank uses 60 hours.") +
         '<div class="field"><label for="customCapMode">Second cap type</label><select id="customCapMode" name="customCapMode"><option value="rolling"' + (s.customCapMode !== "month" ? " selected" : "") + '>Rolling 28 days</option><option value="month"' + (s.customCapMode === "month" ? " selected" : "") + '>Calendar month</option></select></div>' +
-        field("customCap28", "28-day / monthly cap (h)", '<input type="number" step="1" min="1" inputmode="decimal" id="customCap28" name="customCap28" value="' + v("customCap28") + '" placeholder="192">') +
-        field("customResetHours", "Reset break hours (optional)", '<input type="number" step="1" min="1" inputmode="decimal" id="customResetHours" name="customResetHours" value="' + v("customResetHours") + '" placeholder="e.g. 32">') +
+        hmField("customCap28", "28-day / monthly cap", s.customCap28, "Blank uses 192 hours.") +
+        hmField("customResetHours", "Reset break (optional)", s.customResetHours, "Blank means no custom reset break. For example 32 hrs.") +
       '</div><p class="hint">Blank fields use the placeholder values.</p></div>' +
       '</div><div class="actions"><button class="btn" type="submit">Save country &amp; time zone</button></div></form></div>';
     return countryBlock + '<form id="settings-form" class="card" autocomplete="off"><h2>Settings</h2><div class="grid">' +
@@ -686,7 +830,7 @@
       '<div class="field full"><details class="stub-helper"><summary>Calculate from a pay stub</summary>' +
       '<div class="grid" style="margin-top:8px">' +
       field("stubGross", "Regular gross pay ($)", '<input type="number" step="0.01" min="0" inputmode="decimal" id="stubGross" placeholder="e.g. 1500.00">') +
-      field("stubHours", "Hours worked", '<input type="number" step="0.25" min="0" inputmode="decimal" id="stubHours" placeholder="e.g. 40">') +
+      hmField("stubHours", "Hours worked", "", "Hours and minutes from the stub. For example 40 hrs.") +
       field("stubMiles", "Miles paid", '<input type="number" step="1" min="0" inputmode="decimal" id="stubMiles" placeholder="e.g. 1500">') +
       '</div><div class="actions" style="margin-top:8px"><button type="button" class="btn secondary small" data-action="stub-fill">Fill my rates</button></div>' +
       '<p class="small muted" id="stub-msg" style="margin:6px 0 0">Enter gross pay and either hours or miles. Uses the 12.5 mph basis.</p></details></div>' +
@@ -712,7 +856,7 @@
       '<div class="card" id="disclaimer-privacy"><h2>Disclaimer &amp; Privacy</h2>' +
       '<p class="small" style="margin-top:0">Published by MoneyMakerAI. Reference tool only — always verify with your railroad\'s official rules, bulletins, and collective agreement. Privacy: all trip logs and settings stay privately on your device; nothing is sent to any server.</p>' +
       '<p class="small" style="margin-bottom:0"><a href="privacy.html" target="_blank" rel="noopener">Read the full Privacy Policy</a></p></div>' +
-      '<div class="card"><h2>Install on your phone</h2><p class="small">Open this page in your browser, then use <b>Add to Home Screen</b> (iPhone: Share button) or <b>Install app</b> (Android Chrome menu). It then opens like an app and works offline.</p></div>' +
+      '<div class="card" id="install-card"></div>' +
       disclaimer();
   }
 
@@ -757,12 +901,16 @@
 
   function render() {
     var app = $("#app");
+    var banner = $("#install-banner");
+    if (banner && banner.parentNode) banner.parentNode.removeChild(banner);
     applyZone();
     E.setRules(rules());
     var html = view === "now" ? renderNow() : view === "log" ? renderLog() : view === "book" ? renderBook() : view === "rules" ? renderRules() : renderSettings();
     app.innerHTML = html;
+    if (banner) app.insertBefore(banner, app.firstChild);
     $all(".bottomnav button").forEach(function (b) { b.classList.toggle("active", b.dataset.view === view); });
-    if (view === "log") updatePreview();
+    if (view === "log") { updatePreview(); paintCrewSuggest(); }
+    paintInstall();
     tickClock();
   }
 
@@ -776,6 +924,7 @@
 
   // ---------- events ----------
   document.addEventListener("click", function (ev) {
+    if (ev.target.id === "install-modal") { closeInstallModal(); return; }
     var nav = ev.target.closest("[data-view]");
     if (nav) {
       var v = nav.dataset.view;
@@ -823,7 +972,16 @@
     var act = ev.target.closest("[data-action]");
     if (!act) return;
     var a = act.dataset.action;
+    if (a === "install-dismiss") {
+      try { localStorage.setItem(I.DISMISS_KEY, "1"); } catch (e) {}
+      paintInstall();
+      return;
+    }
+    if (a === "install-open") { openInstallModal(); return; }
+    if (a === "install-close") { closeInstallModal(); return; }
+    if (a === "install-go") { runInstallPrompt(); return; }
     if (a === "stub-fill") {
+      syncAllHm(document);
       var g = (document.getElementById("stubGross") || {}).value;
       var hh = (document.getElementById("stubHours") || {}).value;
       var mm = (document.getElementById("stubMiles") || {}).value;
@@ -832,6 +990,40 @@
       if (!rr) { if (msg) msg.textContent = "Enter gross pay and either hours worked or miles paid."; return; }
       setRateFields(rr);
       if (msg) msg.textContent = "Rates filled: $" + rr.hourly.toFixed(2) + "/hr · $" + rr.day.toFixed(2) + " per 100 mi · $" + rr.mile.toFixed(4) + "/mi. Tap Save settings to keep them.";
+      return;
+    }
+    if (a === "crew-add" || a === "crew-remove") {
+      var cform = $("#trip-form"); if (!cform) return;
+      draft = readForm(cform);
+      var crows = (draft.crew || []).slice();
+      if (a === "crew-add") crows.push({ role: "", name: "" });
+      else {
+        crows.splice(Number(act.dataset.crewRemove), 1);
+        if (!crows.length) crows = [{ role: "", name: "" }];
+      }
+      draft.crew = crows;
+      var crewTop = document.getElementById("app").scrollTop;
+      render();
+      document.getElementById("app").scrollTop = crewTop;
+      return;
+    }
+    if (a === "crew-fill") {
+      var name = act.getAttribute("data-name") || "";
+      var inputs = $all('#crew-rows [data-crew="name"]');
+      var target = crewFocus && crewFocus.isConnected && !crewFocus.value.trim() ? crewFocus : null;
+      if (!target) target = inputs.filter(function (el) { return !el.value.trim(); })[0];
+      if (target) {
+        target.value = name;
+        draft = readForm($("#trip-form"));
+        paintCrewSuggest();
+        try { target.focus(); } catch (e) {}
+        return;
+      }
+      var fillForm = $("#trip-form");
+      if (!fillForm) return;
+      draft = readForm(fillForm);
+      draft.crew = (draft.crew || []).concat([{ role: "", name: name }]);
+      render();
       return;
     }
     if (a === "claim-add" || a === "claim-remove") {
@@ -875,7 +1067,7 @@
       download("RailRestCrew-TimeBook-" + todayStr() + ".csv", E.toCSV(state.trips, state.settings), "text/csv;charset=utf-8");
       toast("CSV downloaded");
     } else if (a === "backup") {
-      download("RailRestCrew-backup-" + todayStr() + ".json", E.makeBackup({ trips: state.trips, settings: state.settings }), "application/json");
+      download("RailRestCrew-backup-" + todayStr() + ".json", E.makeBackup({ trips: state.trips, settings: state.settings, crewRoster: state.crewRoster }), "application/json");
       toast("Backup downloaded");
     } else if (a === "print") {
       window.print();
@@ -895,7 +1087,9 @@
 
   document.addEventListener("input", function (ev) {
     if (ev.target.classList && ev.target.classList.contains("time24")) autoColon(ev.target, ev);
+    if (ev.target.getAttribute && ev.target.getAttribute("data-hm-part")) syncHm(ev.target.closest("[data-hm]"));
     if (ev.target.closest("#trip-form")) { draft = readForm($("#trip-form")); updatePreview(); }
+    if (ev.target.getAttribute && ev.target.getAttribute("data-crew") === "name") paintCrewSuggest();
     if (ev.target.dataset && ev.target.dataset.rate) syncRatesFrom(ev.target);
     if (ev.target.closest && ev.target.closest(".claim-row")) refreshClaimsSubtotal();
     if (ev.target.id === "search") {
@@ -924,6 +1118,8 @@
             state.trips = data.trips;
           }
           state.settings = Object.assign({}, DEFAULT_SETTINGS, state.settings, data.settings);
+          if (merge) state.crewRoster = E.mergeRoster(data.crewRoster || [], state.crewRoster);
+          else state.crewRoster = (data.crewRoster || []).slice();
           save(); toast("Restored " + data.trips.length + " trips"); go("book");
         } catch (e) { alert("Could not restore: " + e.message); }
       };
@@ -944,6 +1140,7 @@
       save(); toast("Settings saved"); render();
     }
     if (ev.target.id === "rules-form") {
+      syncAllHm(ev.target);
       var g = new FormData(ev.target);
       var st = state.settings;
       st.ruleset = ["ca", "us", "custom"].indexOf(g.get("ruleset")) >= 0 ? g.get("ruleset") : "ca";
@@ -963,6 +1160,14 @@
   document.addEventListener("change", function (ev) {
     if (ev.target.id === "ruleset") {
       var cf = $("#custom-fields"); if (cf) cf.hidden = ev.target.value !== "custom";
+    }
+    if (ev.target.getAttribute && ev.target.getAttribute("data-crew") === "role") {
+      var row = ev.target.closest(".crew-row");
+      var custom = row && row.querySelector('[data-crew="roleCustom"]');
+      if (custom) {
+        custom.hidden = ev.target.value !== "__other";
+        if (ev.target.value === "__other") { try { custom.focus(); } catch (e) {} }
+      }
     }
   });
 
@@ -1017,6 +1222,12 @@
       if (typed && !TZ.isValidZone(typed)) { if (ev.type === "change") showSaved("saved-rules", "Not a valid zone yet"); return; }
       if (typed) st.timeZone = typed;
       else { var zs = $("#timeZone"); st.timeZone = zs ? zs.value || "" : ""; }
+    } else if (t.closest && t.closest("[data-hm]")) {
+      var box = t.closest("[data-hm]");
+      syncHm(box);
+      var hid = box.querySelector('input[type="hidden"]');
+      if (!hid || !hid.name) return;
+      st[hid.name] = hid.value.trim();
     } else if (/^custom/.test(t.id)) {
       st[t.id] = (t.value || "").trim();
     } else {
@@ -1068,12 +1279,17 @@
   }
   document.addEventListener("focusin", function (ev) {
     var el = ev.target;
+    if (el && el.getAttribute && el.getAttribute("data-crew") === "name") crewFocus = el;
     if (!isField(el)) return;
     keyboardOpen(true);
     setTimeout(function () { scrollFieldIntoView(el); }, 250);
   });
   document.addEventListener("focusout", function (ev) {
     var el = ev.target;
+    if (el && el.getAttribute && el.getAttribute("data-hm-part")) {
+      commitHm(el.closest("[data-hm]"));
+      if (el.closest("#trip-form")) { draft = readForm($("#trip-form")); updatePreview(); }
+    }
     if (el && el.classList && el.classList.contains("time24")) {
       el.value = normalizeTime(el.value);
       el.classList.toggle("bad-time", !!el.value && !validTime(el.value));
@@ -1097,6 +1313,127 @@
       lastVH = vh;
     });
   }
+
+  // ---------- Install / Add to Home Screen ----------
+  function shareIcon() {
+    return '<svg class="share-ico" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" focusable="false"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M12 4v10M8.5 7.5L12 4l3.5 3.5M6 12v6a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2v-6"/></svg>';
+  }
+  function stepItems(info) {
+    return info.steps.map(function (s) {
+      var html = esc(s);
+      if (s.indexOf("Share icon") >= 0) html = html.replace("Share icon", "Share icon " + shareIcon());
+      return "<li>" + html + "</li>";
+    }).join("");
+  }
+  function stepsHtml(mode) {
+    var info = I.instructions(mode);
+    return "<h3>" + esc(info.title) + "</h3><p>" + esc(info.lead) + '</p><ol class="install-steps">' + stepItems(info) + "</ol>";
+  }
+  function currentInstallEnv() {
+    var display = "browser";
+    try {
+      if (window.matchMedia("(display-mode: standalone)").matches) display = "standalone";
+      else if (window.matchMedia("(display-mode: fullscreen)").matches) display = "fullscreen";
+      else if (window.matchMedia("(display-mode: minimal-ui)").matches) display = "minimal-ui";
+    } catch (e) {}
+    var dismissed = false;
+    try { dismissed = localStorage.getItem(I.DISMISS_KEY) === "1"; } catch (e2) {}
+    return {
+      ua: navigator.userAgent || "",
+      touchPoints: navigator.maxTouchPoints || 0,
+      displayMode: display,
+      navigatorStandalone: navigator.standalone === true,
+      dismissed: dismissed,
+      hasPrompt: !!deferredInstall
+    };
+  }
+  function bannerHtml(st) {
+    var info = I.instructions(st.mode);
+    var body = st.canNative
+      ? "<p>" + esc(info.lead) + "</p>"
+      : "<p>" + esc(info.lead) + '</p><ol class="install-steps">' + stepItems(info) + "</ol>";
+    var btn = st.canNative ? '<button type="button" class="btn amber small" data-action="install-go">Install App</button>' : "";
+    var title = st.canNative && st.platform === "desktop" ? "Install RailRestCrew" : info.title;
+    return '<div class="install-copy"><strong>' + esc(title) + "</strong>" + body + "</div>" +
+      '<div class="install-actions">' + btn +
+      '<button type="button" class="install-x" data-action="install-dismiss" aria-label="Dismiss install tip">×</button></div>';
+  }
+  function installCardInner(st) {
+    if (!st || st.installed) {
+      return '<h2>Install on your phone</h2><p class="small" style="margin:0">RailRestCrew is installed on this device. Open it from your home screen. It works offline, and your trips stay on this phone.</p>';
+    }
+    return '<h2>Install on your phone</h2>' +
+      '<p class="small" style="margin-top:0">There is no app-store download. Add it to your home screen and it opens like an app, offline. Your trips stay on this device.</p>' +
+      (st.canNative ? '<div class="actions" style="margin-top:0"><button type="button" class="btn amber" data-action="install-go">Install App</button></div>' : "") +
+      stepsHtml("ios") + stepsHtml("android-manual") + stepsHtml("desktop");
+  }
+  function paintInstall() {
+    if (!I) return;
+    var st = I.installState(currentInstallEnv());
+    var menu = $("#install-menu");
+    if (menu) menu.hidden = !st.showMenu;
+    var banner = $("#install-banner");
+    if (banner) {
+      if (!st.showBanner) { banner.hidden = true; banner.innerHTML = ""; }
+      else { banner.innerHTML = bannerHtml(st); banner.hidden = false; }
+    }
+    var card = $("#install-card");
+    if (card) card.innerHTML = installCardInner(st);
+  }
+  function closeInstallModal() {
+    var modal = $("#install-modal");
+    if (!modal) return;
+    modal.hidden = true;
+    modal.innerHTML = "";
+    var menu = $("#install-menu");
+    if (menu && !menu.hidden) { try { menu.focus(); } catch (e) {} }
+  }
+  function openInstallModal() {
+    if (!I) return;
+    var st = I.installState(currentInstallEnv());
+    var modal = $("#install-modal");
+    if (!modal) return;
+    modal.hidden = false;
+    modal.innerHTML = '<div class="modal" role="dialog" aria-modal="true" aria-labelledby="install-title"><h2 id="install-title">Install / Add to Home Screen</h2>' +
+      (st.canNative ? '<div class="actions" style="margin-top:0"><button type="button" class="btn amber" data-action="install-go">Install App</button></div>' : "") +
+      (st.installed ? "<p>RailRestCrew is already installed on this device.</p>" : stepsHtml("ios") + stepsHtml("android-manual") + stepsHtml("desktop")) +
+      '<div class="actions"><button type="button" class="btn" data-action="install-close">Close</button></div></div>';
+    var closeBtn = modal.querySelector("[data-action='install-close']");
+    if (closeBtn) { try { closeBtn.focus(); } catch (e) {} }
+  }
+  function runInstallPrompt() {
+    if (!deferredInstall) { openInstallModal(); return; }
+    var promptEv = deferredInstall;
+    var done = promptEv.prompt();
+    var choice = promptEv.userChoice || done;
+    Promise.resolve(choice).then(function (result) {
+      deferredInstall = null;
+      if (result && result.outcome === "accepted") {
+        try { localStorage.setItem(I.DISMISS_KEY, "1"); } catch (e) {}
+        closeInstallModal();
+        toast("Installing RailRestCrew");
+      }
+      paintInstall();
+    }).catch(function () { paintInstall(); });
+  }
+  window.addEventListener("beforeinstallprompt", function (e) {
+    e.preventDefault();
+    deferredInstall = e;
+    paintInstall();
+  });
+  window.addEventListener("appinstalled", function () {
+    deferredInstall = null;
+    try { localStorage.setItem(I.DISMISS_KEY, "1"); } catch (e) {}
+    closeInstallModal();
+    paintInstall();
+    toast("RailRestCrew added to your home screen");
+  });
+  document.addEventListener("keydown", function (ev) {
+    if (ev.key === "Escape") {
+      var modal = $("#install-modal");
+      if (modal && !modal.hidden) closeInstallModal();
+    }
+  });
 
   // ---------- start ----------
   load();
