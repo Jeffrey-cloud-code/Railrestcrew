@@ -6,8 +6,12 @@
  * tie-ups, booked rest, live status, cumulative caps, yearly total, pay
  * estimate, CSV export and backup validation.
  *
- * Unofficial personal estimator. Not affiliated with CPKC, TCRC or Transport
- * Canada. Does not replace the company crew system, timeslip or agreement.
+ * Canada DRPR is the default ruleset. Other presets (US FRA, UK Hidden
+ * limits, Australia ONRSR baseline, New Zealand baseline, Custom) reuse the
+ * same Time Book and only change rest / duty / cap math.
+ *
+ * Unofficial personal estimator. Not affiliated with any railway, regulator
+ * or union. Does not replace the company crew system, timeslip or agreement.
  */
 (function (root, factory) {
   if (typeof module === "object" && module.exports) {
@@ -358,7 +362,8 @@
    * Canada: DRPR 12 h home / 10 h away or remote home (+ s. 7.7/7.8 extension).
    * US FRA (49 USC 21103): 10 h off duty; if on-duty + limbo (waiting for or in
    *   deadhead to final release) exceeds 12 h, rest grows by the excess.
-   * Custom: user home/away rest hours.
+   * UK Hidden limits: 12 h between booking off and the next booking on.
+   * Australia / New Zealand / Custom: preset or user home/away rest hours.
    */
   function tripRest(trip) {
     var rs = getRules();
@@ -377,8 +382,10 @@
       });
     }
     var loc = trip.terminalType;
-    var base = loc === "home" ? rs.restHome : rs.restAway;
-    var st = loc === "away" ? R.restStart(trip) : d.end;
+    var homeLike = loc === "home" || (loc === "home-remote" && rs.id !== "custom");
+    var base = homeLike ? rs.restHome : rs.restAway;
+    // UK Hidden limits count rest from booking off, not from room-ready.
+    var st = (rs.id !== "uk" && loc === "away") ? R.restStart(trip) : d.end;
     return withBooked(trip, st, base, 0);
   }
 
@@ -391,7 +398,7 @@
     if (!d || d.hours == null || d.error) return flags;
     var limbo = rs.id === "us" && trip.limboHours > 0 ? trip.limboHours : 0;
     if (d.hours > rs.maxDuty + 1e-9) {
-      flags.push({ level: "block", code: "over-max", text: "On duty " + R.formatDuration(d.hours) + " — over the " + rs.maxDuty + "-hour" + (rs.id === "us" ? " max duty time, as per FRA rest rules. Waiting for or riding a deadhead to final release after 12 h is limbo time — enter it as limbo." : " max duty time.") });
+      flags.push({ level: "block", code: "over-max", text: "On duty " + R.formatDuration(d.hours) + " — over the " + rs.maxDuty + "-hour" + (rs.id === "us" ? " max duty time, as per FRA rest rules. Waiting for or riding a deadhead to final release after 12 h is limbo time — enter it as limbo." : " max duty time (" + (rs.short || "selected rulebook") + ").") });
     }
     if (rs.id === "us" && limbo > 0 && d.hours + limbo > 12) {
       flags.push({ level: "info", code: "limbo-ext", text: "On duty + limbo exceeds 12 h: required rest is 10 h + " + R.formatDuration(d.hours + limbo - 12) + ", as per FRA rest rules." });
@@ -455,29 +462,75 @@
     return "ok";
   }
 
-  // ---------------- Rulesets: Canada DRPR / US FRA / Custom ----------------
+  // ---------------- Rulesets: Canada / US / UK / AU / NZ / Custom ----------------
   function posNum(v, dflt) {
     var n = num(v);
     return n != null && n > 0 ? n : dflt;
   }
+  var RULESET_IDS = ["ca", "us", "uk", "au", "nz", "custom"];
   var RULESETS = {
     ca: {
       id: "ca", country: "Canada", short: "Canada DRPR",
-      label: "Canada — Transport Canada DRPR (CPKC, CN, VIA, shortlines)",
+      label: "Canada — Transport Canada Duty & Rest Period Rules",
       resolve: function () {
-        return { id: "ca", country: "Canada", short: "Canada DRPR", maxDuty: 12, restHome: 12, restAway: 10, cap7: 60, cap28: 192, monthly: false };
+        return { id: "ca", country: "Canada", short: "Canada DRPR", maxDuty: 12, restHome: 12, restAway: 10, cap7: 60, cap28: 192, monthly: false, distanceDefault: "km" };
       }
     },
     us: {
       id: "us", country: "United States", short: "US FRA",
-      label: "United States — FRA Hours of Service, 49 USC 21103 / 49 CFR 228 (BNSF, UP, CSX, NS, CPKC US, Amtrak)",
+      label: "United States — FRA Hours of Service (49 CFR Part 228)",
       resolve: function () {
-        return { id: "us", country: "United States", short: "US FRA", maxDuty: 12, restHome: 10, restAway: 10, capMonth: 276, monthly: true };
+        return { id: "us", country: "United States", short: "US FRA", maxDuty: 12, restHome: 10, restAway: 10, capMonth: 276, monthly: true, distanceDefault: "mi" };
+      }
+    },
+    uk: {
+      id: "uk", country: "United Kingdom", short: "UK Hidden",
+      label: "United Kingdom — ORR / Hidden Fatigue Limits",
+      resolve: function () {
+        return {
+          id: "uk", country: "United Kingdom", short: "UK Hidden",
+          maxDuty: 12, restHome: 12, restAway: 12,
+          cap7: 72, monthly: false,
+          maxConsecutiveTurns: 13, turnsIn14: 13,
+          distanceDefault: "mi"
+        };
+      }
+    },
+    au: {
+      id: "au", country: "Australia", short: "Australia ONRSR",
+      label: "Australia — Rail Safety National Law / ONRSR baseline",
+      resolve: function (s) {
+        s = s || {};
+        return {
+          id: "au", country: "Australia", short: "Australia ONRSR",
+          maxDuty: posNum(s.auMaxDuty, 12),
+          restHome: posNum(s.auRestHome, 12),
+          restAway: posNum(s.auRestAway, 11),
+          monthly: false, customizable: true,
+          turnsIn14: 12,
+          distanceDefault: "km"
+        };
+      }
+    },
+    nz: {
+      id: "nz", country: "New Zealand", short: "New Zealand",
+      label: "New Zealand — Railways Act 2005 / NZTA baseline",
+      resolve: function (s) {
+        s = s || {};
+        return {
+          id: "nz", country: "New Zealand", short: "New Zealand",
+          maxDuty: posNum(s.nzMaxDuty, 12),
+          restHome: posNum(s.nzRestHome, 12),
+          restAway: posNum(s.nzRestAway, 12),
+          monthly: false, customizable: true,
+          maxConsecutiveTurns: 12,
+          distanceDefault: "km"
+        };
       }
     },
     custom: {
       id: "custom", country: "Custom", short: "Custom",
-      label: "Custom / other railroad (any country)",
+      label: "Custom / Worldwide — set your own duty and rest limits",
       resolve: function (s) {
         s = s || {};
         return {
@@ -488,7 +541,8 @@
           cap7: posNum(s.customCap7, 60),
           cap28: posNum(s.customCap28, 192),
           monthly: s.customCapMode === "month",
-          resetHours: posNum(s.customResetHours, 0)
+          resetHours: posNum(s.customResetHours, 0),
+          distanceDefault: "km"
         };
       }
     }
@@ -497,6 +551,47 @@
     settings = settings || {};
     var id = RULESETS[settings.ruleset] ? settings.ruleset : "ca";
     return RULESETS[id].resolve(settings);
+  }
+  function listRulesets() {
+    return RULESET_IDS.map(function (id) {
+      return { id: id, label: RULESETS[id].label, short: RULESETS[id].short, country: RULESETS[id].country };
+    });
+  }
+  function autoDistanceUnit(ruleset) {
+    var id = RULESETS[ruleset] ? ruleset : "ca";
+    var rs = RULESETS[id].resolve({});
+    return rs.distanceDefault === "mi" ? "mi" : "km";
+  }
+  /**
+   * Distance unit for labels. Stored trip numbers stay in the `miles` field
+   * and are never rewritten. "auto" follows the active rulebook.
+   * Existing books that never stored a unit keep miles (the previous UI).
+   */
+  function resolveDistanceUnit(settings, opts) {
+    settings = settings || {};
+    opts = opts || {};
+    if (settings.distanceUnit === "mi" || settings.distanceUnit === "km") return settings.distanceUnit;
+    if (opts.legacyMiles) return "mi";
+    if (!settings.distanceUnit || settings.distanceUnit === "auto") return autoDistanceUnit(settings.ruleset || "ca");
+    return "mi";
+  }
+  function distanceLabel(unit, opts) {
+    opts = opts || {};
+    if (unit === "km") return opts.short ? "km" : "Kilometres";
+    return opts.short ? "mi" : "Miles";
+  }
+  /**
+   * Fill missing settings after loading an older Time Book. Trip records are
+   * left unchanged. Canada stays the default ruleset.
+   */
+  function migrateSettings(settings, opts) {
+    settings = settings && typeof settings === "object" ? Object.assign({}, settings) : {};
+    opts = opts || {};
+    if (!RULESETS[settings.ruleset]) settings.ruleset = "ca";
+    if (settings.distanceUnit !== "mi" && settings.distanceUnit !== "km" && settings.distanceUnit !== "auto") {
+      settings.distanceUnit = opts.legacyBook ? "mi" : "auto";
+    }
+    return settings;
   }
 
   function finalRelease(trip) {
@@ -605,6 +700,63 @@
       }
     }
     return out;
+  }
+
+  /**
+   * Consecutive turns / start-days for UK Hidden limits (13) and the NZ
+   * baseline (12). A gap of at least the rest minimum between release and
+   * the next on-duty starts a new streak. Counts unique calendar start days.
+   */
+  function consecutiveTurnsStatus(trips, now, maxTurns, restHours) {
+    maxTurns = maxTurns || 13;
+    restHours = restHours || 12;
+    var list = sortTrips(trips).map(function (t) {
+      var d = R.dutyInterval(t);
+      if (!d || !d.start || d.start > now) return null;
+      return { trip: t, start: d.start, release: d.end || null };
+    }).filter(Boolean);
+    var out = { streak: 0, maxTurns: maxTurns, required: restHours, level: "none", text: "Log trips to track consecutive turns." };
+    if (!list.length) return out;
+    var idx = 0;
+    for (var i = 1; i < list.length; i++) {
+      var prevRel = list[i - 1].release;
+      if (prevRel && (list[i].start.getTime() - prevRel.getTime()) >= restHours * HOUR - 1000) idx = i;
+    }
+    var days = [];
+    for (var j = idx; j < list.length; j++) {
+      var dn = dayNumber(list[j].start);
+      if (days.indexOf(dn) < 0) days.push(dn);
+    }
+    days.sort(function (a, b) { return a - b; });
+    var streak = 1;
+    for (var k = days.length - 1; k > 0; k--) {
+      if (days[k] - days[k - 1] === 1) streak++;
+      else if (days[k] !== days[k - 1]) break;
+    }
+    out.streak = streak;
+    if (streak >= maxTurns) {
+      out.level = "block";
+      out.text = "You've started " + streak + " turns in a row. This rulebook's reference limit is " + maxTurns + " consecutive turns.";
+    } else if (streak >= maxTurns - 1) {
+      out.level = "warn";
+      out.text = "You've started " + streak + " turns in a row. One more reaches the " + maxTurns + "-turn reference limit.";
+    } else {
+      out.level = "ok";
+      out.text = "You've started " + streak + " turn" + (streak === 1 ? "" : "s") + " in a row. Reference limit: " + maxTurns + " consecutive turns.";
+    }
+    return out;
+  }
+
+  /** Turns whose on-duty start falls in the last `days` days ending at `now`. */
+  function turnsInWindow(trips, now, days) {
+    var start = addH(now, -days * 24);
+    var n = 0;
+    (trips || []).forEach(function (t) {
+      var d = R.dutyInterval(t);
+      if (!d || !d.start || d.error) return;
+      if (d.start.getTime() >= start.getTime() && d.start.getTime() <= now.getTime()) n++;
+    });
+    return n;
   }
 
   /** Custom reset: simple continuous hours off (user figure). */
@@ -734,7 +886,7 @@
       res.dutyLimitAt = addH(res.onDutyAt, rs.maxDuty);
       res.dutyLeft = rs.maxDuty - elapsed;
       res.level = elapsed >= rs.maxDuty ? "over" : elapsed >= rs.maxDuty - 2 ? "warn" : "ok";
-      if (elapsed >= rs.maxDuty) res.warnings.push("Past the " + rs.maxDuty + "-hour max duty time — on duty " + R.formatDuration(elapsed) + (rs.id === "us" ? ", as per FRA rest rules." : "."));
+      if (elapsed >= rs.maxDuty) res.warnings.push("Past the " + rs.maxDuty + "-hour max duty time — on duty " + R.formatDuration(elapsed) + (rs.id === "us" ? ", as per FRA rest rules." : " (" + (rs.short || "selected rulebook") + ")."));
       else if (elapsed >= rs.maxDuty - 2) res.warnings.push("Getting close to the " + rs.maxDuty + "-hour max duty time — on duty " + R.formatDuration(elapsed) + ".");
     } else if (last && last.offDuty) {
       // limbo: still waiting for final release?
@@ -754,14 +906,17 @@
     }
     // caps
     res.bars = [];
-    if (rs.id === "custom" && !rs.monthly) {
+    if (rs.cap7) {
       res.left7 = rs.cap7 - res.h7; res.level7 = level(res.h7, rs.cap7);
+    }
+    if (rs.cap28 && !rs.monthly) {
       res.left28 = rs.cap28 - res.h28; res.level28 = level(res.h28, rs.cap28);
     }
     var mb = monthBounds(now);
     var monthEnd = now < mb.end ? now : mb.end;
     res.monthHours = serviceHoursBetween(sorted, mb.start, monthEnd, rs.id === "us");
     res.monthStart = mb.start;
+    res.turns14 = turnsInWindow(sorted, now, 14);
     if (rs.id === "us") {
       res.monthLeft = rs.capMonth - res.monthHours;
       res.levelMonth = level(res.monthHours, rs.capMonth);
@@ -776,18 +931,32 @@
       }
       res.reset = { level: res.consecutive.level, text: res.consecutive.text, minHours: res.consecutive.required };
     } else {
-      if (!rs.monthly) {
-        if (res.level7 === "over") res.warnings.push("Over your 7-day hours limit (" + rs.cap7 + " h), as per your railroad's rest rules.");
-        else if (res.level7 === "warn") res.warnings.push("Close to your 7-day hours limit — " + R.formatDuration(res.left7) + " left.");
-        if (res.level28 === "over") res.warnings.push("Over your 28-day hours limit (" + rs.cap28 + " h), as per your railroad's rest rules.");
-        else if (res.level28 === "warn") res.warnings.push("Close to your 28-day hours limit — " + R.formatDuration(res.left28) + " left.");
+      if (rs.cap7) {
+        if (res.level7 === "over") res.warnings.push("Over the 7-day hours limit (" + rs.cap7 + " h) under " + (rs.short || "your rulebook") + ".");
+        else if (res.level7 === "warn") res.warnings.push("Close to the 7-day hours limit — " + R.formatDuration(res.left7) + " left.");
+      }
+      if (rs.cap28 && !rs.monthly) {
+        if (res.level28 === "over") res.warnings.push("Over the 28-day hours limit (" + rs.cap28 + " h) under " + (rs.short || "your rulebook") + ".");
+        else if (res.level28 === "warn") res.warnings.push("Close to the 28-day hours limit — " + R.formatDuration(res.left28) + " left.");
       }
       if (rs.monthly) {
         res.monthLeft = rs.cap28 - res.monthHours;
         res.levelMonth = level(res.monthHours, rs.cap28);
         if (res.levelMonth === "over") res.warnings.push("Over your monthly hours limit (" + rs.cap28 + " h), as per your railroad's rest rules.");
       }
-      res.reset = customResetStatus(sorted, now, rs);
+      if (rs.maxConsecutiveTurns) {
+        res.consecutive = consecutiveTurnsStatus(sorted, now, rs.maxConsecutiveTurns, rs.restHome);
+        if (res.consecutive.level === "block") res.warnings.push(res.consecutive.text);
+        else if (res.consecutive.level === "warn") res.warnings.push(res.consecutive.text);
+      }
+      if (rs.turnsIn14 && res.turns14 > rs.turnsIn14) {
+        res.warnings.push("More than " + rs.turnsIn14 + " turns in 14 days (" + res.turns14 + "), a reference limit under " + (rs.short || "this rulebook") + ".");
+      }
+      res.reset = rs.id === "custom" ? customResetStatus(sorted, now, rs) : {
+        level: res.consecutive ? res.consecutive.level : "none",
+        text: res.consecutive ? res.consecutive.text : "This rulebook uses rest between turns rather than a Canada-style reset break.",
+        minHours: rs.restHome
+      };
     }
     return res;
   }
@@ -1013,9 +1182,11 @@
     if (obj.data && typeof obj.data === "object" && Array.isArray(obj.data.trips)) obj = obj.data;
     var trips = (obj.trips || []).map(function (t) { return normalizeTrip(t); });
     var savedRoster = Array.isArray(obj.crewRoster) ? obj.crewRoster : [];
+    var rawSettings = obj.settings && typeof obj.settings === "object" ? obj.settings : {};
+    var hadBook = Array.isArray(obj.trips);
     return {
       trips: trips,
-      settings: obj.settings && typeof obj.settings === "object" ? obj.settings : {},
+      settings: migrateSettings(rawSettings, { legacyBook: hadBook && !rawSettings.distanceUnit }),
       crewRoster: mergeRoster(crewNamesFromTrips(trips), savedRoster)
     };
   }
@@ -1092,11 +1263,19 @@
     groupKey: groupKey,
     groupLabel: groupLabel,
     RULESETS: RULESETS,
+    RULESET_IDS: RULESET_IDS,
     resolveRules: resolveRules,
+    listRulesets: listRulesets,
+    autoDistanceUnit: autoDistanceUnit,
+    resolveDistanceUnit: resolveDistanceUnit,
+    distanceLabel: distanceLabel,
+    migrateSettings: migrateSettings,
     setRules: setRules,
     getRules: getRules,
     finalRelease: finalRelease,
     consecutiveDaysStatus: consecutiveDaysStatus,
+    consecutiveTurnsStatus: consecutiveTurnsStatus,
+    turnsInWindow: turnsInWindow,
     serviceHoursBetween: serviceHoursBetween,
     monthBounds: monthBounds,
     TZ: TZ

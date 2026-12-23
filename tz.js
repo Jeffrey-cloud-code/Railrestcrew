@@ -165,6 +165,11 @@
     ["America/New_York", "Eastern – New York"],
     ["America/Halifax", "Atlantic – Halifax"],
     ["America/St_Johns", "Newfoundland – St. John's"],
+    ["Europe/London", "UK – London"],
+    ["Australia/Perth", "Australia – Perth"],
+    ["Australia/Adelaide", "Australia – Adelaide"],
+    ["Australia/Sydney", "Australia – Sydney"],
+    ["Pacific/Auckland", "New Zealand – Auckland"],
     ["UTC", "UTC"]
   ];
 

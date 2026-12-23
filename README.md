@@ -1,7 +1,9 @@
 # RailRestCrew — Time Book & Duty/Rest Calculator
 
-Unofficial, mobile-first railroad Time Book and duty & rest calculator for Canadian running-trades crews.
+Unofficial, mobile-first railroad Time Book and duty & rest calculator for rail crews worldwide.
+Canada (Transport Canada Duty & Rest Period Rules) is the default rulebook. Other presets cover the US, UK, Australia, New Zealand, and a custom worldwide rulebook.
 Works offline, needs no account or server, and keeps every trip in the browser on the device (localStorage).
+Rulebooks are reference presets — always verify against your local collective agreement and regulator.
 
 ## Open it
 - Online: host this folder on any static host (itch.io HTML5 upload, GitHub Pages). `index.html` is the entry file.
@@ -19,7 +21,7 @@ Works offline, needs no account or server, and keeps every trip in the browser o
   Leave the off-duty time blank to start an open trip; **Tie up now** on Status finishes it.
 - **Time Book** – ledger grouped by month or semi-monthly (1–15 / 16–end), search, short-claim filter, tap a trip to edit or delete,
   CSV export, print. On phones the ledger shows as cards.
-- **Rules** – plain summary of the public Transport Canada DRPR figures used.
+- **Rules** – plain summary of the active rulebook (Canada DRPR by default).
 - **Settings** – optional home terminal, pay estimate (hourly, per mile, or per trip; rates blank by default), reset minimum 32/36 h,
   optional call lead, clock format, JSON backup/restore, CSV export, example trips, delete all.
 
@@ -34,12 +36,13 @@ Works offline, needs no account or server, and keeps every trip in the browser o
 
 ## Tests
 `node tests/ux.test.js`
+`node tests/rulesets.test.js`
 
 ## Files
 index.html, styles.css, rules.js (DRPR engine from Canadian Crew Log), engine.js (Time Book logic), app.js (screens),
 sw.js + manifest.webmanifest (offline/install on https), install.js (Add to Home Screen helper), icons/, tests/, screenshots/.
 
-Not affiliated with CPKC, TCRC or Transport Canada. Not an official timeslip, crew system or clearance to work.
+Not affiliated with any railway, regulator or union. Not an official timeslip, crew system or clearance to work.
 
 ## v1.1 — Country / ruleset and time zone
 - **Settings → Country, railroad & time zone**: choose Canada — Transport Canada DRPR (default), United States — FRA Hours of Service
@@ -53,6 +56,12 @@ Not affiliated with CPKC, TCRC or Transport Canada. Not an official timeslip, cr
   as entered wall-clock times in the selected zone; durations are true elapsed hours across daylight-saving changes.
 - Header badge shows railroad (if set), active ruleset and time-zone label.
 - Tests: `node tests/ux.test.js`.
+
+## v1.10 — Worldwide rulebooks
+- Status, Rules and Settings have a **Country / rest rulebook** selector. Canada DRPR stays the default, so existing Canadian users see the same calculations.
+- Presets: Canada DRPR, US FRA Hours of Service, UK ORR / Hidden Fatigue Limits, Australia ONRSR baseline (customisable), New Zealand baseline (customisable), and Custom / Worldwide.
+- Distance can be shown in miles or kilometres, with Auto (miles for US/UK, km otherwise). Saved trip numbers are not converted.
+- Older Time Books without a rulebook or distance unit keep Canada and miles.
 
 ## v1.9 — Hours & minutes, crew, install
 - Durations (rest booked, held away, limbo, claim hours, custom rule hours, pay-stub hours) are entered as **Hrs** and **Min**. The Time Book still stores decimal hours, so older trips, rest math, and backups stay the same. Screens show `8h 45m` plus the decimal when it helps payroll.

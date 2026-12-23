@@ -8,9 +8,19 @@
     otAfter8: false, shiftDiff: false, shiftDiffAfternoon: "", shiftDiffNight: "",
     resetHours: 32, callLeadMinutes: "", groupMode: "month", clock24: true, accepted: false,
     ruleset: "ca", timeZone: "", railroad: "", customCountry: "",
-    customMaxDuty: "", customRestHome: "", customRestAway: "", customCap7: "", customCap28: "", customCapMode: "rolling", customResetHours: ""
+    customMaxDuty: "", customRestHome: "", customRestAway: "", customCap7: "", customCap28: "", customCapMode: "rolling", customResetHours: "",
+    auMaxDuty: "", auRestHome: "", auRestAway: "", nzMaxDuty: "", nzRestHome: "", nzRestAway: "",
+    distanceUnit: "auto"
   };
-  var RAILROAD_OPTIONS = ["CPKC", "CN", "BNSF", "Union Pacific (UP)", "CSX", "Norfolk Southern (NS)", "VIA Rail", "Amtrak"];
+  var RAILROAD_OPTIONS = ["CPKC", "CN", "VIA Rail", "BNSF", "Union Pacific (UP)", "CSX", "Norfolk Southern (NS)", "Amtrak", "Network Rail", "Aurizon", "Pacific National", "KiwiRail"];
+  var RULESET_OPTIONS = [
+    ["ca", "Canada — Transport Canada Duty & Rest Period Rules"],
+    ["us", "United States — FRA Hours of Service (49 CFR Part 228)"],
+    ["uk", "United Kingdom — ORR / Hidden Fatigue Limits"],
+    ["au", "Australia — Rail Safety National Law / ONRSR baseline"],
+    ["nz", "New Zealand — Railways Act 2005 / NZTA baseline"],
+    ["custom", "Custom / Worldwide — set your own limits"]
+  ];
 
   var state = { trips: [], settings: Object.assign({}, DEFAULT_SETTINGS), crewRoster: [] };
   var deferredInstall = null;
@@ -26,8 +36,9 @@
       if (!raw) return;
       var obj = E.unpackBook(raw);
       state.trips = obj.trips;
-      state.settings = Object.assign({}, DEFAULT_SETTINGS, obj.settings || {});
+      state.settings = Object.assign({}, DEFAULT_SETTINGS, E.migrateSettings(obj.settings || {}, { legacyBook: !(obj.settings && obj.settings.distanceUnit) }));
       state.settings.clock24 = true;
+      if (!E.RULESETS[state.settings.ruleset]) state.settings.ruleset = "ca";
       state.crewRoster = obj.crewRoster || [];
     } catch (e) { console.warn("Could not read saved Time Book", e); }
   }
@@ -102,6 +113,13 @@
   // Always 24-hour military time (HH:MM), never AM/PM.
   function clock(d) { return d ? R.formatClock(d, false) + (TZ ? " " + zoneAbbr(d) : "") : "—"; }
   function rules() { return E.resolveRules(state.settings); }
+  function distUnit() { return E.resolveDistanceUnit(state.settings); }
+  function distWord(short) { return E.distanceLabel(distUnit(), { short: !!short }); }
+  function rulesetOptionsHtml(selected) {
+    return RULESET_OPTIONS.map(function (o) {
+      return '<option value="' + o[0] + '"' + (selected === o[0] ? " selected" : "") + '>' + o[1] + '</option>';
+    }).join("");
+  }
   function applyZone() {
     if (!TZ) return;
     var tz = state.settings.timeZone;
@@ -110,7 +128,8 @@
   function nowZ() { return TZ ? TZ.now() : new Date(); }
   function rulesetBadge() {
     var rs = rules();
-    var name = rs.id === "ca" ? "Canada DRPR" : rs.id === "us" ? "US FRA" : "Custom" + (state.settings.customCountry ? " · " + state.settings.customCountry : "");
+    var name = rs.short || "Canada DRPR";
+    if (rs.id === "custom" && state.settings.customCountry) name += " · " + state.settings.customCountry;
     var rr = (state.settings.railroad || "").trim();
     return (rr ? esc(rr) + " · " : "") + esc(name) + " · " + esc(zoneAbbr());
   }
@@ -145,7 +164,11 @@
     });
   }
   function money(n) { return "$" + Number(n).toFixed(2); }
-  function termLabel(t) { return t === "away" ? "AFHT" : t === "home-remote" ? "Remote home" : "Home terminal"; }
+  function termLabel(t) {
+    if (t === "away") return rules().id === "ca" ? "AFHT" : "Away terminal";
+    if (t === "home-remote") return "Remote home";
+    return "Home terminal";
+  }
   function toast(msg) {
     var el = $("#toast"); el.textContent = msg; el.hidden = false;
     clearTimeout(toast._t); toast._t = setTimeout(function () { el.hidden = true; }, 2600);
@@ -172,6 +195,13 @@
 
   function leftNote(used, cap) { var l = cap - used; return l >= 0 ? dur(l) + " left" : dur(-l) + " over"; }
 
+  function rulebookPicker() {
+    var rs = rules();
+    return '<div class="card rulebook-card"><label class="lbl" for="ruleset-quick">Country / rest rulebook</label>' +
+      '<select id="ruleset-quick" aria-label="Country or rest rulebook">' + rulesetOptionsHtml(rs.id) + '</select>' +
+      '<p class="hint" style="margin:6px 0 0">Active: <b>' + esc(rs.label || rs.short) + '</b>. Rest, alerts and totals follow this rulebook. Canada stays the default. Logged trips stay the same. Always check your local agreement and regulator.</p></div>';
+  }
+
   function limitsCards(st, rs) {
     var h = "";
     if (rs.id === "us") {
@@ -186,27 +216,47 @@
         '<p class="small muted" style="margin-bottom:0">As per FRA rest rules: starting work 6 days in a row means 48 h off at your home terminal; 7 days in a row means 72 h off. The count starts over after 48 h or more off.</p></div>';
       return h;
     }
-    var cap7 = rs.id === "custom" ? rs.cap7 : 60;
-    var cap28 = rs.id === "custom" ? rs.cap28 : 192;
-    if (rs.id === "custom" && rs.monthly) {
-      h += '<div class="card"><h2>Duty limits</h2><div class="bars">' +
-        bar("Last 7 days (limit " + cap7 + " h)", st.h7, cap7, st.level7, leftNote(st.h7, cap7) + " · the last 7 days, counting back from now") +
-        bar("This calendar month (limit " + cap28 + " h)", st.monthHours, cap28, st.levelMonth, leftNote(st.monthHours, cap28)) +
-        '</div></div>';
-    } else {
-      h += '<div class="card"><h2>' + (rs.id === "custom" ? "Duty limits" : "Rolling duty limits") + '</h2><div class="bars">' +
-        bar("Last 7 days (limit " + cap7 + " h)", st.h7, cap7, st.level7, leftNote(st.h7, cap7) + " · the last 7 days, counting back from now") +
-        bar("Last 28 days (limit " + cap28 + " h)", st.h28, cap28, st.level28, leftNote(st.h28, cap28) + " · the last 28 days, counting back from now") +
-        (rs.id === "ca" ? bar("14 days (reference 112 h)", st.h14, 112, "ok", "For reference only — not a hard limit.") +
-        bar(st.year + " year to date (2,500 h reference)", st.yearHours, 2500, st.levelYear === "ok" ? "ok" : st.levelYear, dur(Math.max(0, st.yearLeft)) + " to 2,500 h") : "") +
+    if (rs.id === "ca") {
+      h += '<div class="card"><h2>Rolling duty limits</h2><div class="bars">' +
+        bar("Last 7 days (limit 60 h)", st.h7, 60, st.level7, leftNote(st.h7, 60) + " · the last 7 days, counting back from now") +
+        bar("Last 28 days (limit 192 h)", st.h28, 192, st.level28, leftNote(st.h28, 192) + " · the last 28 days, counting back from now") +
+        bar("14 days (reference 112 h)", st.h14, 112, "ok", "For reference only — not a hard limit.") +
+        bar(st.year + " year to date (2,500 h reference)", st.yearHours, 2500, st.levelYear === "ok" ? "ok" : st.levelYear, dur(Math.max(0, st.yearLeft)) + " to 2,500 h") +
         '</div>';
-      if (st.state === "onDuty" && rs.id === "ca") {
+      if (st.state === "onDuty") {
         h += '<p class="small muted" style="margin:10px 0 0">This duty so far counts toward: ' + dur(st.duty7) + ' in the DRPR 7-day window, ' + dur(st.duty28) + ' in the 28-day window (the days before + this trip).</p>';
       }
       h += '</div>';
+    } else if (rs.id === "custom" && rs.monthly) {
+      h += '<div class="card"><h2>Duty limits</h2><div class="bars">' +
+        bar("Last 7 days (limit " + rs.cap7 + " h)", st.h7, rs.cap7, st.level7, leftNote(st.h7, rs.cap7) + " · the last 7 days, counting back from now") +
+        bar("This calendar month (limit " + rs.cap28 + " h)", st.monthHours, rs.cap28, st.levelMonth, leftNote(st.monthHours, rs.cap28)) +
+        '</div></div>';
+    } else if (rs.id === "uk") {
+      h += '<div class="card"><h2>Hidden-limit duty totals</h2><div class="bars">' +
+        bar("Last 7 days (limit 72 h)", st.h7, 72, st.level7, leftNote(st.h7, 72) + " · Hidden limits weekly cap") +
+        bar("Turns in 14 days (limit 13)", st.turns14 || 0, 13, (st.turns14 || 0) > 13 ? "over" : (st.turns14 || 0) >= 12 ? "warn" : "ok", ((st.turns14 || 0) + " / 13 turns")) +
+        '</div></div>';
+    } else if (rs.id === "au" || rs.id === "nz") {
+      h += '<div class="card"><h2>Duty totals <span class="muted small">· reference</span></h2><div class="bars">' +
+        bar("Last 7 days", st.h7, Math.max(st.h7, 72), "ok", "Shown for awareness. This baseline has no single national weekly hour cap.") +
+        (rs.turnsIn14 ? bar("Shifts in 14 days (NSW/QLD outer limit 12)", st.turns14 || 0, 12, (st.turns14 || 0) > 12 ? "over" : "ok", (st.turns14 || 0) + " / 12") : "") +
+        '</div><p class="small muted" style="margin:10px 0 0">Operators and enterprise agreements often set tighter limits. Adjust the baseline in Settings if your agreement differs.</p></div>';
+    } else {
+      h += '<div class="card"><h2>Duty limits</h2><div class="bars">' +
+        bar("Last 7 days (limit " + rs.cap7 + " h)", st.h7, rs.cap7, st.level7, leftNote(st.h7, rs.cap7) + " · the last 7 days, counting back from now") +
+        bar("Last 28 days (limit " + rs.cap28 + " h)", st.h28, rs.cap28, st.level28, leftNote(st.h28, rs.cap28) + " · the last 28 days, counting back from now") +
+        '</div></div>';
+    }
+    if (rs.maxConsecutiveTurns && st.consecutive) {
+      var ct = st.consecutive;
+      h += '<div class="card"><h2>Consecutive turns <span class="pill ' + (ct.level || "none") + '">' + ct.streak + '</span></h2>' +
+        '<p style="margin:0">' + esc(ct.text) + '</p></div>';
     }
     var rb = st.reset;
+    if (!rb) return h;
     if (rs.id === "custom" && !rb.minHours) return h;
+    if (rs.id !== "ca" && rs.id !== "custom") return h;
     h += '<div class="card"><h2>Reset break <span class="pill ' + (rb.level || "none") + '">' + (rb.level === "ok" ? "On track" : rb.level === "warn" ? "Check" : rb.level === "block" ? "Overdue" : "—") + '</span></h2>' +
       '<p style="margin:0">' + esc(rb.text) + '</p>' +
       (rb.current && !rb.current.qualified ? '<p class="small muted">Off since ' + clock(rb.current.start) + ' (' + dur(rb.current.offHours) + '). A reset break would be complete at ' + clock(rb.current.qualifiesAt) + ' if you stay off.</p>' : '') +
@@ -256,7 +306,7 @@
         '<div class="actions"><button class="btn amber" data-action="onduty">On duty now</button></div></section>';
     } else {
       h += '<section class="hero"><div class="label">Welcome to RailRestCrew</div><div class="big">Your Time Book is empty</div>' +
-        '<div class="sub">Log your first trip and your rest, call time and rolling totals are worked out automatically.</div>' +
+        '<div class="sub">For rail crews worldwide. Log your first trip and rest, call time and duty totals follow the rulebook you pick. Canada is the default.</div>' +
         '<div class="actions"><button class="btn amber" data-action="onduty">On duty now</button><button class="btn secondary" style="color:#f4efe3;border-color:#f4efe3" data-view="log">Log a past trip</button>' +
         '<button class="btn secondary" style="color:#f4efe3;border-color:#f4efe3" data-action="demo">Try example trips</button></div></section>';
     }
@@ -268,6 +318,7 @@
 
     if (state.trips.length) h += hoursWorkedCard(true);
 
+    h += rulebookPicker();
     h += limitsCards(st, rs);
 
     // Last few trips
@@ -536,12 +587,12 @@
       field("date", "Date (on duty)", '<input type="date" id="date" name="date" value="' + v("date") + '" required>') +
       field("train", "Train ID / symbol", '<input type="text" id="train" name="train" value="' + v("train") + '" placeholder="e.g. 101-18">') +
       field("subdivision", "Subdivision", '<input type="text" id="subdivision" name="subdivision" value="' + v("subdivision") + '" placeholder="e.g. Subdivision name">') +
-      field("tieUpStation", "Tie-up station", '<input type="text" id="tieUpStation" name="tieUpStation" value="' + v("tieUpStation") + '" placeholder="e.g. Kamloops / Alyth Yard">') +
+      field("tieUpStation", "Tie-up station", '<input type="text" id="tieUpStation" name="tieUpStation" value="' + v("tieUpStation") + '" placeholder="e.g. home terminal or crew hotel">') +
       field("origin", "Origin", '<input type="text" id="origin" name="origin" value="' + v("origin") + '">') +
       field("destination", "Destination", '<input type="text" id="destination" name="destination" value="' + v("destination") + '">') +
       crewSection(d) +
-      '<div class="field full"><span class="lbl">Rest location (Home terminal vs. AFHT)</span><div class="seg" id="term-seg">' +
-        [["home", "Home terminal"], ["away", "AFHT (Away-from-home terminal)"], ["home-remote", "Remote home"]].map(function (o) {
+      '<div class="field full"><span class="lbl">Rest location</span><div class="seg" id="term-seg">' +
+        [["home", "Home terminal"], ["away", rset.id === "ca" ? "AFHT (Away-from-home terminal)" : "Away terminal"], ["home-remote", "Remote home"]].map(function (o) {
           return '<button type="button" data-term="' + o[0] + '" class="' + (d.terminalType === o[0] ? "on" : "") + '">' + o[1] + '</button>';
         }).join("") + '</div><input type="hidden" name="terminalType" id="terminalType" value="' + v("terminalType") + '"></div>' +
       field("onTime", "On-duty time", timeInput("onTime", v("onTime"), "14:30")) +
@@ -554,10 +605,10 @@
           return '<option value="' + o[0] + '"' + (d.endReason === o[0] ? " selected" : "") + '>' + o[1] + '</option>';
         }).join("") + '</select></div>' : '') +
       (rset.id === "us" ? hmField("limboHours", "Limbo time", d.limboHours, "Waiting for / in deadhead to final release after off duty. Rest starts at final release.") : '') +
-      '<div class="field away-only" ' + (d.terminalType === "away" ? "" : "hidden") + '><label for="roomReadyTime">Room ready at AFHT rest (optional)</label>' + timeInput("roomReadyTime", v("roomReadyTime"), "02:15") + '<span class="hint">AFHT rest starts when the room is available.</span></div>' +
+      '<div class="field away-only" ' + (d.terminalType === "away" ? "" : "hidden") + '><label for="roomReadyTime">Room ready at away rest (optional)</label>' + timeInput("roomReadyTime", v("roomReadyTime"), "02:15") + '<span class="hint">' + (rset.id === "uk" ? "UK Hidden limits count rest from booking off." : "Away rest starts when the room is available.") + '</span></div>' +
       hmField("bookedRest", "Rest booked", d.bookedRest, "Optional. For example 24 hrs 0 min at home. Booked rest can make you available later, never earlier.") +
       hmField("heldAway", "Held away", d.heldAway, "Time held away from home, in hours and minutes.") +
-      field("miles", "Miles", '<input type="number" id="miles" name="miles" step="0.1" min="0" inputmode="decimal" value="' + v("miles") + '">') +
+      field("miles", distWord(), '<input type="number" id="miles" name="miles" step="0.1" min="0" inputmode="decimal" value="' + v("miles") + '">') +
       field("payAmount", "Wage claim amount ($)", '<input type="number" id="payAmount" name="payAmount" step="0.01" min="0" inputmode="decimal" value="' + v("payAmount") + '" placeholder="optional">') +
       field("wageClaim", "Wage claim / timeslip note", '<input type="text" id="wageClaim" name="wageClaim" value="' + v("wageClaim") + '" placeholder="claim #, arbitrary, etc.">', null, true) +
       '<div class="field full"><label for="notes">Notes</label><textarea id="notes" name="notes" placeholder="Delays, crew, anything to remember">' + v("notes") + '</textarea></div>' +
@@ -609,21 +660,27 @@
       ["Undisturbed 8 h", clock(c.rest.undisturbed.start) + " – " + clock(c.rest.undisturbed.end)],
     ];
     var rr = rules();
+    rows.unshift(["Rulebook", rr.short || rr.label]);
     if (rr.id === "us") {
       var stu = E.status(list, c.rest.start, state.settings);
       rows.push(["Month total at release", stu.monthHours.toFixed(1) + " / 276 h"]);
       rows.push(["Consecutive start days", String(stu.consecutive.streak)]);
+    } else if (rr.id === "uk") {
+      rows.push(["7-day total at tie-up", c.h7.toFixed(1) + " / 72 h"]);
+    } else if (rr.cap7 || rr.id === "ca" || rr.id === "custom") {
+      rows.push(["7-day total at tie-up", c.h7.toFixed(1) + " / " + (rr.id === "ca" ? 60 : rr.cap7) + " h"]);
+      if (rr.id === "ca" || rr.cap28) rows.push(["28-day total at tie-up", c.h28.toFixed(1) + " / " + (rr.id === "ca" ? 192 : rr.cap28) + " h"]);
     } else {
-      rows.push(["7-day total at tie-up", c.h7.toFixed(1) + " / " + (rr.id === "custom" ? rr.cap7 : 60) + " h"]);
-      rows.push(["28-day total at tie-up", c.h28.toFixed(1) + " / " + (rr.id === "custom" ? rr.cap28 : 192) + " h"]);
+      rows.push(["7-day total at tie-up", c.h7.toFixed(1) + " h"]);
     }
     if (pay) rows.push(["Est. pay", money(pay.amount)]);
     var crewPretty = E.crewText(t.crew);
     if (crewPretty) rows.push(["Crew", crewPretty]);
+    var cap7 = rr.id === "ca" ? 60 : rr.cap7;
     box.innerHTML = '<dl>' + rows.map(function (r) { return '<dt>' + r[0] + '</dt><dd>' + esc(r[1]) + '</dd>'; }).join("") + '</dl>' +
       c.flags.map(function (f) { return '<div class="notice ' + (f.level === "block" ? "block" : f.level === "info" ? "info" : "") + '" style="margin:8px 0 0">' + esc(f.text) + '</div>'; }).join("") +
-      (rules().id !== "us" && c.h7 > (rules().id === "custom" ? rules().cap7 : 60) ? '<div class="notice block" style="margin:8px 0 0">7-day total is over 60 h.</div>' : '') +
-      (rules().id === "ca" && c.h28 > 192 ? '<div class="notice block" style="margin:8px 0 0">28-day total is over 192 h.</div>' : '');
+      (cap7 && rr.id !== "us" && c.h7 > cap7 ? '<div class="notice block" style="margin:8px 0 0">7-day total is over ' + cap7 + ' h.</div>' : '') +
+      (rr.id === "ca" && c.h28 > 192 ? '<div class="notice block" style="margin:8px 0 0">28-day total is over 192 h.</div>' : '');
   }
 
   function saveForm(form) {
@@ -695,8 +752,8 @@
       var totH = 0, miles = 0, pay = 0, shorts = 0;
       g.forEach(function (t) { var dh = E.dutyHours(t); if (dh != null) totH += dh; if (t.miles) miles += t.miles; var p = E.tripPay(t, state.settings); if (p) pay += p.amount; if (t.shortClaim) shorts++; });
       h += '<section class="ledger-group"><div class="ledger-head"><h3>' + esc(E.groupLabel(k)) + '</h3><div class="tot">' + g.length + ' trip' + (g.length === 1 ? "" : "s") + ' · ' + dur(totH) +
-        (miles ? " · " + miles.toFixed(1) + " mi" : "") + (showPay ? " · est. " + money(pay) : "") + (shorts ? " · " + shorts + " short" : "") + '</div></div>';
-      h += '<div class="table-wrap"><table class="ledger"><thead><tr><th>Date</th><th>Train</th><th>From → To</th><th>Tied up</th><th class="n">On</th><th class="n">Off</th><th class="n">Duty</th><th>Rest up</th><th>Available</th><th class="n">Booked</th><th class="n">7d</th><th class="n">28d</th><th class="n">Mi</th>' + (showPay ? '<th class="n">Est. pay</th>' : '') + '<th>Notes</th><th class="no-print">Actions</th></tr></thead><tbody>';
+        (miles ? " · " + miles.toFixed(1) + " " + distWord(true) : "") + (showPay ? " · est. " + money(pay) : "") + (shorts ? " · " + shorts + " short" : "") + '</div></div>';
+      h += '<div class="table-wrap"><table class="ledger"><thead><tr><th>Date</th><th>Train</th><th>From → To</th><th>Tied up</th><th class="n">On</th><th class="n">Off</th><th class="n">Duty</th><th>Rest up</th><th>Available</th><th class="n">Booked</th><th class="n">7d</th><th class="n">28d</th><th class="n">' + distWord(true) + '</th>' + (showPay ? '<th class="n">Est. pay</th>' : '') + '<th>Notes</th><th class="no-print">Actions</th></tr></thead><tbody>';
       g.forEach(function (t) {
         var c = E.computeTrip(t, all);
         var p = E.tripPay(t, state.settings);
@@ -712,8 +769,8 @@
           '<td class="mono">' + (c.rest ? clock(c.rest.restUp) : "—") + (c.rest && c.rest.extension.applied ? ' <span class="flags">ext.</span>' : '') + '</td>' +
           '<td class="mono">' + (c.rest ? clock(c.rest.available) : "—") + '</td>' +
           '<td class="n"' + (t.bookedRest != null ? ' title="' + esc(E.formatHours(t.bookedRest, { withDecimal: true })) + '"' : "") + '>' + (t.bookedRest != null ? dur(t.bookedRest) : "") + '</td>' +
-          '<td class="n"' + (c.h7 > 60 ? ' style="color:#b23a2e;font-weight:700"' : '') + '>' + (c.h7 != null ? c.h7.toFixed(1) : "") + '</td>' +
-          '<td class="n"' + (c.h28 > 192 ? ' style="color:#b23a2e;font-weight:700"' : '') + '>' + (c.h28 != null ? c.h28.toFixed(1) : "") + '</td>' +
+          '<td class="n"' + ((rules().cap7 || rules().id === "ca") && c.h7 > (rules().id === "ca" ? 60 : rules().cap7) ? ' style="color:#b23a2e;font-weight:700"' : '') + '>' + (c.h7 != null ? c.h7.toFixed(1) : "") + '</td>' +
+          '<td class="n"' + (rules().id === "ca" && c.h28 > 192 ? ' style="color:#b23a2e;font-weight:700"' : '') + '>' + (c.h28 != null ? c.h28.toFixed(1) : "") + '</td>' +
           '<td class="n">' + (t.miles != null ? t.miles : "") + '</td>' +
           (showPay ? '<td class="n">' + (p ? money(p.amount) : "") + '</td>' : '') +
           '<td>' + esc(notes) + (t.crew && t.crew.length ? '<div class="flags">Crew: ' + esc(E.crewText(t.crew)) + '</div>' : '') + (t.claims && t.claims.length ? '<div class="flags claims-cell">Claims: ' + esc(E.claimsText(t.claims)) + '</div>' : '') + (c.flags.length ? '<div class="flags">' + esc(c.flags.map(flagLabel).join(", ")) + '</div>' : '') + '</td>' + '<td class="row-actions no-print">' + rowActions(t) + '</td></tr>';
@@ -728,9 +785,42 @@
   // ---------- Rules ----------
   function renderRules() {
     var rid = rules().id;
-    if (rid === "us") return renderRulesUS();
-    if (rid === "custom") return renderRulesCustom();
-    return renderRulesCA();
+    var pick = rulebookPicker();
+    if (rid === "us") return pick + renderRulesUS();
+    if (rid === "uk") return pick + renderRulesUK();
+    if (rid === "au") return pick + renderRulesAU();
+    if (rid === "nz") return pick + renderRulesNZ();
+    if (rid === "custom") return pick + renderRulesCustom();
+    return pick + renderRulesCA();
+  }
+  function renderRulesUK() {
+    return '<div class="card rules"><h2>Duty &amp; rest rules used — UK Hidden limits</h2>' +
+      '<p class="small muted">Reference preset based on the post-Clapham “Hidden limits” still widely cited in UK rail: 12 h max turn, 12 h rest between turns, 72 h working week, and no more than 13 turns in 14 days. ORR now expects a risk-based fatigue plan; company standards and agreements can be tighter. Always verify locally.</p><dl>' +
+      '<dt>Maximum shift — 12 hours</dt><dd>No more than 12 hours per turn of duty.</dd>' +
+      '<dt>Rest between turns — 12 hours</dt><dd>Minimum rest from booking off to the next booking on, at home or away.</dd>' +
+      '<dt>Weekly cap — 72 hours</dt><dd>Shown as a rolling 7-day total against 72 h.</dd>' +
+      '<dt>Consecutive turns — 13</dt><dd>No more than 13 turns in any 14-day period, and no more than 13 consecutive turns.</dd>' +
+      '</dl>' + privacyNote() + '</div>';
+  }
+  function renderRulesAU() {
+    var c = rules();
+    return '<div class="card rules"><h2>Duty &amp; rest rules used — Australia ONRSR baseline</h2>' +
+      '<p class="small muted">Rail Safety National Law requires a fatigue risk management program. NSW and Queensland also have Schedule 2 outer limits for some train drivers. This preset is a practical 12 h shift / 11–12 h rest baseline you can customise for your operator or enterprise agreement. Always verify locally.</p><dl>' +
+      '<dt>Maximum shift</dt><dd>' + c.maxDuty + ' h</dd>' +
+      '<dt>Rest at home depot</dt><dd>' + c.restHome + ' h</dd>' +
+      '<dt>Rest away</dt><dd>' + c.restAway + ' h</dd>' +
+      '<dt>NSW / QLD reference</dt><dd>Some prescribed driver work is limited to 12 shifts in 14 days. Shown as a reference count.</dd>' +
+      '</dl>' + privacyNote() + '</div>';
+  }
+  function renderRulesNZ() {
+    var c = rules();
+    return '<div class="card rules"><h2>Duty &amp; rest rules used — New Zealand baseline</h2>' +
+      '<p class="small muted">The Railways Act 2005 requires each operator’s safety case to keep rail personnel fit for duty and not impaired by fatigue. It does not set a single national hour cap. This preset uses a 12 h shift and 10–12 h rest baseline, matching common collective-agreement figures, and is customisable. Always verify against your operator and agreement.</p><dl>' +
+      '<dt>Maximum shift</dt><dd>' + c.maxDuty + ' h</dd>' +
+      '<dt>Rest at home</dt><dd>' + c.restHome + ' h</dd>' +
+      '<dt>Rest away</dt><dd>' + c.restAway + ' h</dd>' +
+      '<dt>Consecutive work periods</dt><dd>Reference limit of 12 consecutive turns, matching a common absolute figure in NZ rail agreements.</dd>' +
+      '</dl>' + privacyNote() + '</div>';
   }
   function renderRulesUS() {
     return '<div class="card rules"><h2>Duty &amp; rest rules used — US FRA</h2>' +
@@ -752,7 +842,7 @@
       '<dt>Rolling 7-day cap</dt><dd>' + c.cap7 + ' h</dd>' +
       '<dt>' + (c.monthly ? "Calendar month cap" : "Rolling 28-day cap") + '</dt><dd>' + c.cap28 + ' h</dd>' +
       '<dt>Reset break</dt><dd>' + (c.resetHours ? c.resetHours + " h continuous off" : "not set") + '</dd>' +
-      '</dl><p class="small">These are the values entered in Settings. Custom rules do not apply Canada or US extensions. Always check your own railway\'s rules and agreement.</p>' + privacyNote() + '</div>';
+      '</dl><p class="small">These are the values entered in Settings. Custom rules do not apply Canada or US extensions. Always check your own railway\'s rules, collective agreement and regulator.</p>' + privacyNote() + '</div>';
   }
   function renderRulesCA() {
     return '<div class="card rules"><h2>Duty &amp; rest rules used — Canada DRPR</h2>' +
@@ -785,11 +875,15 @@
     var rsid = rules().id;
     var rrSaved = (state.settings.railroad || "").trim();
     var rrChoice = !rrSaved ? "" : (RAILROAD_OPTIONS.indexOf(rrSaved) >= 0 ? rrSaved : "__other");
-    var countryBlock = '<div class="card"><h2>Country, railroad &amp; time zone</h2><form id="rules-form" autocomplete="off"><div class="grid">' +
-      '<div class="field full"><label for="ruleset">Country / ruleset</label><select id="ruleset" name="ruleset">' +
-        [["ca", "Canada — Transport Canada DRPR (CPKC, CN, VIA, shortlines)"], ["us", "United States — FRA Hours of Service (BNSF, UP, CSX, NS, CPKC US, Amtrak)"], ["custom", "Custom / other railroad (any country)"]].map(function (o) {
-          return '<option value="' + o[0] + '"' + (rsid === o[0] ? " selected" : "") + '>' + o[1] + '</option>';
-        }).join("") + '</select><span class="hint">Changes how rest, limits and reset are calculated. Your logged trips stay the same.</span></div>' +
+    var distSel = state.settings.distanceUnit || "auto";
+    var countryBlock = '<div class="card"><h2>Country, rest rulebook &amp; time zone</h2><form id="rules-form" autocomplete="off"><div class="grid">' +
+      '<div class="field full"><label for="ruleset">Country / rest rulebook</label><select id="ruleset" name="ruleset">' +
+        rulesetOptionsHtml(rsid) + '</select><span class="hint">Changes how rest, limits and alerts are calculated. Your logged trips stay the same. Presets are references — always check your local agreement and regulator.</span></div>' +
+      '<div class="field full"><label for="distanceUnit">Distance unit</label><select id="distanceUnit" name="distanceUnit">' +
+        '<option value="auto"' + (distSel === "auto" ? " selected" : "") + '>Auto (miles for US/UK, km otherwise)</option>' +
+        '<option value="mi"' + (distSel === "mi" ? " selected" : "") + '>Miles</option>' +
+        '<option value="km"' + (distSel === "km" ? " selected" : "") + '>Kilometres</option>' +
+        '</select><span class="hint">Labels only. Saved trip numbers are not converted, so older logs stay intact. Active unit: ' + distWord() + '.</span></div>' +
       '<div class="field full"><label for="railroadSel">Railroad / employer (optional)</label><select id="railroadSel" name="railroadSel">' +
         [["", "None / Not set"]].concat(RAILROAD_OPTIONS.map(function (x) { return [x, x]; })).concat([["__other", "Other / Custom…"]]).map(function (o) {
           return '<option value="' + esc(o[0]) + '"' + (rrChoice === o[0] ? " selected" : "") + '>' + esc(o[1]) + '</option>';
@@ -799,15 +893,25 @@
       '<div class="field full"><label for="timeZone">Time zone</label><select id="timeZone" name="timeZone">' + zoneOpts + '</select></div>' +
       '<div class="field full"><label for="timeZoneCustom">Or type any IANA time zone</label><input type="text" id="timeZoneCustom" name="timeZoneCustom" placeholder="e.g. Europe/London, Australia/Perth"><span class="hint" id="tz-hint">Active: ' + esc(TZ.getZone()) + ' (' + esc(zoneAbbr()) + '). All times you enter and see are in this zone.</span></div>' +
       '<div class="custom-only field full" id="custom-fields"' + (rsid === "custom" ? "" : " hidden") + '><div class="grid">' +
-        field("customCountry", "Country / railroad label", '<input type="text" id="customCountry" name="customCountry" value="' + v("customCountry") + '" placeholder="e.g. Australia">') +
+        field("customCountry", "Country / railroad label", '<input type="text" id="customCountry" name="customCountry" value="' + v("customCountry") + '" placeholder="e.g. South Africa">') +
         hmField("customMaxDuty", "Max duty", s.customMaxDuty, "Blank uses 12 hours.") +
-        hmField("customRestHome", "Home rest", s.customRestHome, "Blank uses 12 hours.") +
-        hmField("customRestAway", "Away rest", s.customRestAway, "Blank uses 10 hours.") +
-        hmField("customCap7", "Rolling 7-day cap", s.customCap7, "Blank uses 60 hours.") +
+        hmField("customRestHome", "Minimum home rest", s.customRestHome, "Blank uses 12 hours.") +
+        hmField("customRestAway", "Minimum away rest", s.customRestAway, "Blank uses 10 hours.") +
+        hmField("customCap7", "Optional weekly / 7-day cap", s.customCap7, "Blank uses 60 hours.") +
         '<div class="field"><label for="customCapMode">Second cap type</label><select id="customCapMode" name="customCapMode"><option value="rolling"' + (s.customCapMode !== "month" ? " selected" : "") + '>Rolling 28 days</option><option value="month"' + (s.customCapMode === "month" ? " selected" : "") + '>Calendar month</option></select></div>' +
-        hmField("customCap28", "28-day / monthly cap", s.customCap28, "Blank uses 192 hours.") +
+        hmField("customCap28", "Optional 28-day / monthly cap", s.customCap28, "Blank uses 192 hours.") +
         hmField("customResetHours", "Reset break (optional)", s.customResetHours, "Blank means no custom reset break. For example 32 hrs.") +
-      '</div><p class="hint">Blank fields use the placeholder values.</p></div>' +
+      '</div><p class="hint">Blank fields use the placeholder values. Any rail crew can set these to match a local agreement.</p></div>' +
+      '<div class="preset-only field full" id="au-fields"' + (rsid === "au" ? "" : " hidden") + '><div class="grid">' +
+        hmField("auMaxDuty", "Max shift (optional)", s.auMaxDuty, "Blank uses the 12-hour baseline.") +
+        hmField("auRestHome", "Home rest (optional)", s.auRestHome, "Blank uses 12 hours.") +
+        hmField("auRestAway", "Away rest (optional)", s.auRestAway, "Blank uses 11 hours.") +
+      '</div><p class="hint">Customise the Australia baseline to match your operator or enterprise agreement.</p></div>' +
+      '<div class="preset-only field full" id="nz-fields"' + (rsid === "nz" ? "" : " hidden") + '><div class="grid">' +
+        hmField("nzMaxDuty", "Max shift (optional)", s.nzMaxDuty, "Blank uses the 12-hour baseline.") +
+        hmField("nzRestHome", "Home rest (optional)", s.nzRestHome, "Blank uses 12 hours.") +
+        hmField("nzRestAway", "Away rest (optional)", s.nzRestAway, "Blank uses 12 hours. Common absolute minimum is 10 hours.") +
+      '</div><p class="hint">Customise the New Zealand baseline to match your operator or collective agreement.</p></div>' +
       '</div><div class="actions"><button class="btn" type="submit">Save country &amp; time zone</button></div></form></div>';
     return countryBlock + '<form id="settings-form" class="card" autocomplete="off"><h2>Settings</h2><div class="grid">' +
       field("homeTerminal", "Home terminal (optional)", '<input type="text" id="homeTerminal" name="homeTerminal" value="' + v("homeTerminal") + '">', "Used as the default origin.", true) +
@@ -834,8 +938,8 @@
       field("stubMiles", "Miles paid", '<input type="number" step="1" min="0" inputmode="decimal" id="stubMiles" placeholder="e.g. 1500">') +
       '</div><div class="actions" style="margin-top:8px"><button type="button" class="btn secondary small" data-action="stub-fill">Fill my rates</button></div>' +
       '<p class="small muted" id="stub-msg" style="margin:6px 0 0">Enter gross pay and either hours or miles. Uses the 12.5 mph basis.</p></details></div>' +
-      '<div class="field"><label for="resetHours">Reset break minimum</label><select id="resetHours" name="resetHours"><option value="32"' + (Number(s.resetHours) !== 36 ? " selected" : "") + '>32 h (DRPR freight)</option><option value="36"' + (Number(s.resetHours) === 36 ? " selected" : "") + '>36 h</option></select></div>' +
-      field("callLeadMinutes", "Call lead (minutes, optional)", '<input type="number" step="5" min="0" max="720" inputmode="numeric" id="callLeadMinutes" name="callLeadMinutes" value="' + v("callLeadMinutes") + '" placeholder="e.g. 120">', "Not a TC rule. Shows earliest call = available − lead.") +
+      (rsid === "ca" ? '<div class="field"><label for="resetHours">Reset break minimum</label><select id="resetHours" name="resetHours"><option value="32"' + (Number(s.resetHours) !== 36 ? " selected" : "") + '>32 h (DRPR freight)</option><option value="36"' + (Number(s.resetHours) === 36 ? " selected" : "") + '>36 h</option></select></div>' : '') +
+      field("callLeadMinutes", "Call lead (minutes, optional)", '<input type="number" step="5" min="0" max="720" inputmode="numeric" id="callLeadMinutes" name="callLeadMinutes" value="' + v("callLeadMinutes") + '" placeholder="e.g. 120">', "Optional. Shows earliest call = available − lead.") +
       '</div><div class="actions"><button class="btn" type="submit">Save settings</button></div></form>' +
 
       '<div class="card"><h2>Backup &amp; restore</h2><p class="small muted">Your Time Book is saved automatically in this browser on this device. Nothing is uploaded. Clearing browser data removes it, so download a backup now and then.</p>' +
@@ -865,7 +969,7 @@
   }
 
   function disclaimer() {
-    return '<p class="disclaimer">RailRestCrew is an unofficial personal notebook and estimator. It is not affiliated with or endorsed by CPKC, TCRC, Transport Canada or any railway or union, and it is not an official timeslip, crew system or clearance to work. Always check against the official rules, your collective agreement and company system.</p>';
+    return '<p class="disclaimer">RailRestCrew is an unofficial personal notebook and estimator for rail crews worldwide. It is not affiliated with or endorsed by any railway, regulator or union, and it is not an official timeslip, crew system or clearance to work. Rulebooks are reference presets — always check the official rules, your collective agreement and company system.</p>';
   }
 
   // ---------- demo ----------
@@ -1117,7 +1221,8 @@
             if (state.trips.length && !confirm("Replace your current " + state.trips.length + " trips with the backup?")) return;
             state.trips = data.trips;
           }
-          state.settings = Object.assign({}, DEFAULT_SETTINGS, state.settings, data.settings);
+          state.settings = Object.assign({}, DEFAULT_SETTINGS, state.settings, E.migrateSettings(data.settings || {}, { legacyBook: !(data.settings && data.settings.distanceUnit) }));
+          if (!E.RULESETS[state.settings.ruleset]) state.settings.ruleset = "ca";
           if (merge) state.crewRoster = E.mergeRoster(data.crewRoster || [], state.crewRoster);
           else state.crewRoster = (data.crewRoster || []).slice();
           save(); toast("Restored " + data.trips.length + " trips"); go("book");
@@ -1143,7 +1248,8 @@
       syncAllHm(ev.target);
       var g = new FormData(ev.target);
       var st = state.settings;
-      st.ruleset = ["ca", "us", "custom"].indexOf(g.get("ruleset")) >= 0 ? g.get("ruleset") : "ca";
+      st.ruleset = E.RULESET_IDS.indexOf(g.get("ruleset")) >= 0 ? g.get("ruleset") : "ca";
+      st.distanceUnit = ["auto", "mi", "km"].indexOf(g.get("distanceUnit")) >= 0 ? g.get("distanceUnit") : "auto";
       st.railroad = railroadFromForm(g);
       var typed = (g.get("timeZoneCustom") || "").trim();
       if (typed) {
@@ -1152,7 +1258,7 @@
       } else {
         st.timeZone = g.get("timeZone") || "";
       }
-      ["customCountry", "customMaxDuty", "customRestHome", "customRestAway", "customCap7", "customCap28", "customCapMode", "customResetHours"].forEach(function (k) { st[k] = (g.get(k) || "").trim(); });
+      ["customCountry", "customMaxDuty", "customRestHome", "customRestAway", "customCap7", "customCap28", "customCapMode", "customResetHours", "auMaxDuty", "auRestHome", "auRestAway", "nzMaxDuty", "nzRestHome", "nzRestAway"].forEach(function (k) { st[k] = (g.get(k) || "").trim(); });
       applyZone();
       save(); toast("Saved · " + rulesetBadge().replace(/<[^>]*>/g, "").replace(/&amp;/g, "&")); render();
     }
@@ -1160,6 +1266,12 @@
   document.addEventListener("change", function (ev) {
     if (ev.target.id === "ruleset") {
       var cf = $("#custom-fields"); if (cf) cf.hidden = ev.target.value !== "custom";
+      var auf = $("#au-fields"); if (auf) auf.hidden = ev.target.value !== "au";
+      var nzf = $("#nz-fields"); if (nzf) nzf.hidden = ev.target.value !== "nz";
+    }
+    if (ev.target.id === "ruleset-quick") {
+      state.settings.ruleset = E.RULESET_IDS.indexOf(ev.target.value) >= 0 ? ev.target.value : "ca";
+      save(); E.setRules(rules()); toast("Rulebook · " + rules().short); render();
     }
     if (ev.target.getAttribute && ev.target.getAttribute("data-crew") === "role") {
       var row = ev.target.closest(".crew-row");
@@ -1211,9 +1323,13 @@
     } else if (t.id === "railroadCustom") {
       st.railroad = t.value.trim();
     } else if (t.id === "ruleset") {
-      st.ruleset = ["ca", "us", "custom"].indexOf(t.value) >= 0 ? t.value : "ca";
+      st.ruleset = E.RULESET_IDS.indexOf(t.value) >= 0 ? t.value : "ca";
       var cf = $("#custom-fields"); if (cf) cf.hidden = st.ruleset !== "custom";
-      if (st.ruleset === "custom" && ev.type === "change") { save(); E.setRules(rules()); updateBadge(); showSaved(); render(); return; }
+      var auf = $("#au-fields"); if (auf) auf.hidden = st.ruleset !== "au";
+      var nzf = $("#nz-fields"); if (nzf) nzf.hidden = st.ruleset !== "nz";
+      if (ev.type === "change") { save(); E.setRules(rules()); updateBadge(); showSaved(); render(); return; }
+    } else if (t.id === "distanceUnit") {
+      st.distanceUnit = ["auto", "mi", "km"].indexOf(t.value) >= 0 ? t.value : "auto";
     } else if (t.id === "timeZone") {
       st.timeZone = t.value || "";
       var tc = $("#timeZoneCustom"); if (tc) tc.value = "";
@@ -1228,7 +1344,7 @@
       var hid = box.querySelector('input[type="hidden"]');
       if (!hid || !hid.name) return;
       st[hid.name] = hid.value.trim();
-    } else if (/^custom/.test(t.id)) {
+    } else if (/^(custom|au|nz)/.test(t.id)) {
       st[t.id] = (t.value || "").trim();
     } else {
       return;
