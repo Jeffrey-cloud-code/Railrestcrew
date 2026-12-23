@@ -148,6 +148,9 @@ form .grid{display:grid;grid-template-columns:1fr 1fr;gap:10px 12px}
 }
 
 .rules-badge{margin:2px 0 0;font-size:11px;color:#e9c77a;letter-spacing:.4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%;white-space:normal}
+.rulebook-card{padding:12px 14px}
+.rulebook-card select{width:100%;padding:11px 10px;border:1.5px solid var(--rule);border-radius:9px;background:#fffdf7;min-height:46px}
+.preset-only[hidden]{display:none}
 .print-head{display:none}
 .custom-only[hidden],.us-only[hidden]{display:none}
 @media print{.print-head{display:block;font-weight:700;margin-bottom:8px}}

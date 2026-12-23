@@ -1,5 +1,5 @@
 /* RailRestCrew service worker: caches the app so it opens offline (https hosts only). */
-const CACHE = "railrestcrew-v1.9.0";
+const CACHE = "railrestcrew-v1.10.0";
 const SHELL = ["./index.html", "./styles.css", "./tz.js", "./rules.js", "./engine.js", "./install.js", "./app.js", "./manifest.webmanifest",
   "./privacy.html", "./icons/icon.svg", "./icons/favicon.png", "./icons/apple-touch-icon.png", "./icons/icon-192.png", "./icons/icon-512.png"];
 self.addEventListener("install", (e) => {

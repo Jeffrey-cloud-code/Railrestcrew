@@ -1,7 +1,7 @@
 {
   "name": "RailRestCrew — Time Book & Duty/Rest Calculator",
   "short_name": "RailRestCrew",
-  "description": "Unofficial railroad Time Book and duty & rest calculator for Canadian running-trades crews. Works offline; data stays on your device.",
+  "description": "Unofficial railroad Time Book and duty & rest calculator for rail crews worldwide. Works offline; data stays on your device.",
   "id": "./",
   "start_url": "./index.html",
   "scope": "./",
@@ -11,7 +11,7 @@
   "prefer_related_applications": false,
   "background_color": "#1b2420",
   "theme_color": "#1b2420",
-  "lang": "en-CA",
+  "lang": "en",
   "icons": [
     {
       "src": "icons/icon-192.png",
