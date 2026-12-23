@@ -4,7 +4,7 @@
  * Duty and Rest Period Rules, public text 25 Nov 2020, application document
  * 25 May 2023) and adds Time Book helpers: trip normalisation, overnight
  * tie-ups, booked rest, live status, cumulative caps, yearly total, pay
- * estimate, CSV export and backup validation.
+ * estimate, CSV export, CRA TL2 simplified meal claims, and backup validation.
  *
  * Canada DRPR is the default ruleset. Other presets (US FRA, UK Hidden
  * limits, Australia ONRSR baseline, New Zealand baseline, Custom) reuse the
@@ -591,6 +591,24 @@
     if (settings.distanceUnit !== "mi" && settings.distanceUnit !== "km" && settings.distanceUnit !== "auto") {
       settings.distanceUnit = opts.legacyBook ? "mi" : "auto";
     }
+    if (settings.craMealsVisible !== "on" && settings.craMealsVisible !== "off" && settings.craMealsVisible !== "auto") {
+      settings.craMealsVisible = "auto";
+    }
+    if (settings.craMealRate === "" || settings.craMealRate == null || !isFinite(Number(settings.craMealRate)) || Number(settings.craMealRate) < 0) {
+      settings.craMealRate = CRA_DEFAULTS.mealRate;
+    } else {
+      settings.craMealRate = Number(settings.craMealRate);
+    }
+    if (settings.craDeductionPct === "" || settings.craDeductionPct == null || !isFinite(Number(settings.craDeductionPct)) || Number(settings.craDeductionPct) < 0) {
+      settings.craDeductionPct = CRA_DEFAULTS.deductionPct;
+    } else {
+      settings.craDeductionPct = Math.min(100, Number(settings.craDeductionPct));
+    }
+    if (settings.craReimbursement === "" || settings.craReimbursement == null || !isFinite(Number(settings.craReimbursement)) || Number(settings.craReimbursement) < 0) {
+      settings.craReimbursement = "";
+    } else {
+      settings.craReimbursement = Number(settings.craReimbursement);
+    }
     return settings;
   }
 
@@ -1166,6 +1184,8 @@
       trips: data.trips || [],
       settings: data.settings && typeof data.settings === "object" ? data.settings : {},
       crewRoster: mergeRoster([], data.crewRoster || []),
+      craManualTrips: normalizeCraManualTrips(data.craManualTrips || []),
+      craOverrides: normalizeCraOverrides(data.craOverrides || {}),
       savedAt: new Date().toISOString()
     };
   }
@@ -1187,7 +1207,9 @@
     return {
       trips: trips,
       settings: migrateSettings(rawSettings, { legacyBook: hadBook && !rawSettings.distanceUnit }),
-      crewRoster: mergeRoster(crewNamesFromTrips(trips), savedRoster)
+      crewRoster: mergeRoster(crewNamesFromTrips(trips), savedRoster),
+      craManualTrips: normalizeCraManualTrips(obj.craManualTrips || []),
+      craOverrides: normalizeCraOverrides(obj.craOverrides || {})
     };
   }
 
@@ -1222,6 +1244,466 @@
     if (p[2] === "A") return base + " · 1–15";
     if (p[2] === "B") return base + " · 16–end";
     return base;
+  }
+
+  // ---------- CRA TL2 simplified method (T4044 / IC73-21R9) ----------
+  // Current T4044 (2025 guide, still the latest as of Dec 2026): $23 CAD per meal
+  // including sales tax; one meal every 4 hours from departure; max 3 meals per
+  // 24-hour period that begins at departure; 50% deduction for railway / standard
+  // transport employees. Long-haul truck 80% does not apply to railway crews.
+  var CRA_DEFAULTS = {
+    mealRate: 23,
+    deductionPct: 50,
+    hoursPerMeal: 4,
+    maxMealsPerDay: 3,
+    dayHours: 24
+  };
+
+  function craRates(settings) {
+    settings = settings || {};
+    var rate = Number(settings.craMealRate);
+    var pct = Number(settings.craDeductionPct);
+    if (!isFinite(rate) || rate < 0) rate = CRA_DEFAULTS.mealRate;
+    if (!isFinite(pct) || pct < 0) pct = CRA_DEFAULTS.deductionPct;
+    if (pct > 100) pct = 100;
+    var reimb = Number(settings.craReimbursement);
+    if (!isFinite(reimb) || reimb < 0) reimb = 0;
+    return { mealRate: rate, deductionPct: pct, reimbursement: reimb };
+  }
+
+  function craMealsVisible(settings) {
+    settings = settings || {};
+    if (settings.craMealsVisible === "on") return true;
+    if (settings.craMealsVisible === "off") return false;
+    return (settings.ruleset || "ca") === "ca";
+  }
+
+  /**
+   * Eligible meals from hours away.
+   * One meal after every 4 hours from departure, max 3 meals in each 24-hour
+   * period that begins at the home-terminal departure time.
+   */
+  function craMealsFromHours(hoursAway) {
+    var hours = Number(hoursAway);
+    if (!isFinite(hours) || hours < CRA_DEFAULTS.hoursPerMeal) return 0;
+    var meals = 0;
+    var remaining = hours;
+    while (remaining >= CRA_DEFAULTS.hoursPerMeal - 1e-9) {
+      var dayHours = Math.min(remaining, CRA_DEFAULTS.dayHours);
+      meals += Math.min(CRA_DEFAULTS.maxMealsPerDay, Math.floor((dayHours + 1e-9) / CRA_DEFAULTS.hoursPerMeal));
+      remaining -= CRA_DEFAULTS.dayHours;
+    }
+    return meals;
+  }
+
+  function craClaimAmounts(meals, settings) {
+    var rates = craRates(settings);
+    var n = Math.max(0, Number(meals) || 0);
+    var gross = Math.round(n * rates.mealRate * 100) / 100;
+    var deductible = Math.round(gross * (rates.deductionPct / 100) * 100) / 100;
+    return { meals: n, gross: gross, deductible: deductible, mealRate: rates.mealRate, deductionPct: rates.deductionPct };
+  }
+
+  function placeKey(s) { return String(s == null ? "" : s).trim().toLowerCase(); }
+
+  function craHomeName(settings) {
+    return String((settings && settings.homeTerminal) || "").trim();
+  }
+
+  function isHomePlace(name, settings) {
+    var home = placeKey(craHomeName(settings));
+    if (!home) return false;
+    return placeKey(name) === home;
+  }
+
+  function isHomeTieUp(trip) {
+    return trip && (trip.terminalType === "home" || trip.terminalType === "home-remote");
+  }
+
+  function craAfhtName(members, settings) {
+    var home = placeKey(craHomeName(settings));
+    var i, t, cand;
+    for (i = 0; i < (members || []).length; i++) {
+      t = members[i];
+      cand = t.destination || t.tieUpStation || "";
+      if (cand && placeKey(cand) !== home) return String(cand).trim();
+    }
+    for (i = 0; i < (members || []).length; i++) {
+      t = members[i];
+      cand = t.origin || t.tieUpStation || "";
+      if (cand && placeKey(cand) !== home) return String(cand).trim();
+    }
+    return "AFHT";
+  }
+
+  function wallParts(iso) {
+    iso = String(iso || "");
+    return { date: iso.slice(0, 10), time: iso.slice(11, 16) };
+  }
+
+  function combineWall(date, time) {
+    if (!date || !time) return "";
+    var d = combine(date, time);
+    return d ? R.toLocalInput(d) : "";
+  }
+
+  function hoursBetweenIso(a, b) {
+    var da = R.parseLocal(a), db = R.parseLocal(b);
+    if (!da || !db) return null;
+    return (db.getTime() - da.getTime()) / HOUR;
+  }
+
+  function overnightFlag(onIso, offIso) {
+    return !!(onIso && offIso && onIso.slice(0, 10) !== offIso.slice(0, 10));
+  }
+
+  function normalizeCraManualTrip(e) {
+    e = e || {};
+    var onDate = e.onDate || e.date || "";
+    var onTime = e.onTime || "";
+    var offDate = e.offDate || "";
+    var offTime = e.offTime || "";
+    var onDuty = combineWall(onDate, onTime);
+    var offDuty = "";
+    if (onDuty && offTime) {
+      var off;
+      if (offDate) off = combine(offDate, offTime);
+      else {
+        off = combine(onDate, offTime);
+        if (off && (off.getTime() < R.parseLocal(onDuty).getTime() || e.nextDay)) off = addDaysWall(off, 1);
+      }
+      if (off) {
+        offDuty = R.toLocalInput(off);
+        offDate = ymd(off);
+      }
+    }
+    var meals = e.mealsOverride;
+    if (meals === "" || meals == null) meals = null;
+    else {
+      meals = Number(meals);
+      if (!isFinite(meals) || meals < 0) meals = null;
+      else meals = Math.round(meals);
+    }
+    return {
+      id: e.id || uid(),
+      manual: true,
+      date: onDate,
+      onDate: onDate,
+      onTime: onTime,
+      offDate: offDate,
+      offTime: offTime,
+      nextDay: !!e.nextDay,
+      onDuty: onDuty,
+      offDuty: offDuty,
+      afht: String(e.afht || e.destination || "").trim(),
+      mealsOverride: meals,
+      notes: String(e.notes || "").trim(),
+      exclude: !!e.exclude
+    };
+  }
+
+  function normalizeCraManualTrips(list) {
+    if (!Array.isArray(list)) return [];
+    return list.map(normalizeCraManualTrip).filter(function (t) { return t.onDate && t.onTime; });
+  }
+
+  function normalizeCraOverride(e) {
+    e = e || {};
+    var meals = e.meals;
+    if (meals === "" || meals == null) meals = null;
+    else {
+      meals = Number(meals);
+      if (!isFinite(meals) || meals < 0) meals = null;
+      else meals = Math.round(meals);
+    }
+    return {
+      onDate: e.onDate || "",
+      onTime: e.onTime || "",
+      offDate: e.offDate || "",
+      offTime: e.offTime || "",
+      afht: String(e.afht || "").trim(),
+      meals: meals,
+      notes: String(e.notes || "").trim(),
+      exclude: !!e.exclude
+    };
+  }
+
+  function normalizeCraOverrides(obj) {
+    var out = {};
+    if (!obj || typeof obj !== "object") return out;
+    Object.keys(obj).forEach(function (k) {
+      if (!k) return;
+      out[k] = normalizeCraOverride(obj[k]);
+    });
+    return out;
+  }
+
+  function applyCraOverride(row, ov) {
+    if (!ov) return row;
+    if (ov.onDate && ov.onTime) {
+      row.onDate = ov.onDate;
+      row.onTime = ov.onTime;
+      row.onDuty = combineWall(ov.onDate, ov.onTime) || row.onDuty;
+    }
+    if (ov.offTime) {
+      row.offTime = ov.offTime;
+      row.offDate = ov.offDate || row.offDate || row.onDate;
+      var off = combine(row.offDate, ov.offTime);
+      var on = R.parseLocal(row.onDuty);
+      if (off && on && off.getTime() < on.getTime() && !ov.offDate) off = addDaysWall(off, 1);
+      if (off) {
+        row.offDuty = R.toLocalInput(off);
+        row.offDate = ymd(off);
+        row.offTime = ov.offTime;
+      }
+    }
+    if (ov.afht) row.afht = ov.afht;
+    if (ov.meals != null) row.mealsOverride = ov.meals;
+    if (ov.notes) row.notes = ov.notes;
+    if (ov.exclude) row.exclude = true;
+    row.overridden = !!(ov.onDate || ov.onTime || ov.offTime || ov.afht || ov.meals != null || ov.notes || ov.exclude);
+    return row;
+  }
+
+  function finishCraRow(row, settings) {
+    row.hoursAway = hoursBetweenIso(row.onDuty, row.offDuty);
+    if (row.hoursAway != null && row.hoursAway < 0) row.hoursAway = null;
+    row.overnight = overnightFlag(row.onDuty, row.offDuty);
+    row.year = (row.onDuty || row.date || "").slice(0, 4);
+    var autoMeals = !row.open && row.offDuty && row.hoursAway != null ? craMealsFromHours(row.hoursAway) : 0;
+    row.autoMeals = autoMeals;
+    row.meals = row.mealsOverride != null && !row.open ? row.mealsOverride : autoMeals;
+    var claim = craClaimAmounts(row.exclude || row.open || !row.offDuty ? 0 : row.meals, settings);
+    row.gross = claim.gross;
+    row.deductible = claim.deductible;
+    row.eligible = !row.exclude && !row.open && !!row.offDuty && row.hoursAway != null && row.hoursAway >= CRA_DEFAULTS.hoursPerMeal && row.meals > 0;
+    row.shortHours = !row.offDuty ? false : (row.hoursAway != null && row.hoursAway < CRA_DEFAULTS.hoursPerMeal);
+    return row;
+  }
+
+  function makeCraAbsence(members, settings, overrides, kind) {
+    members = members || [];
+    var first = members[0] || {};
+    var last = members[members.length - 1] || first;
+    var onParts = wallParts(first.onDuty);
+    var offParts = wallParts(last.offDuty);
+    var id = "auto:" + (first.id || "x") + ":" + (last.id || first.id || "x");
+    var row = {
+      id: id,
+      kind: kind || "paired",
+      manual: false,
+      demo: members.some(function (t) { return t.demo; }),
+      tripIds: members.map(function (t) { return t.id; }),
+      date: first.date || onParts.date,
+      onDate: onParts.date,
+      onTime: first.onTime || onParts.time,
+      offDate: last.offDuty ? (last.offDate || offParts.date) : "",
+      offTime: last.offDuty ? (last.offTime || offParts.time) : "",
+      onDuty: first.onDuty || "",
+      offDuty: last.offDuty || "",
+      afht: craAfhtName(members, settings),
+      mealsOverride: null,
+      notes: "",
+      exclude: false,
+      open: kind === "open" || !last.offDuty,
+      unpaired: kind === "unpaired"
+    };
+    applyCraOverride(row, overrides && overrides[id]);
+    return finishCraRow(row, settings);
+  }
+
+  function makeCraManualAbsence(trip, settings) {
+    var t = normalizeCraManualTrip(trip);
+    var row = {
+      id: "man:" + t.id,
+      kind: "manual",
+      manual: true,
+      demo: false,
+      tripIds: [],
+      manualId: t.id,
+      date: t.onDate,
+      onDate: t.onDate,
+      onTime: t.onTime,
+      offDate: t.offDate,
+      offTime: t.offTime,
+      onDuty: t.onDuty,
+      offDuty: t.offDuty,
+      afht: t.afht || "AFHT",
+      mealsOverride: t.mealsOverride,
+      notes: t.notes,
+      exclude: t.exclude,
+      open: !t.offDuty,
+      unpaired: false
+    };
+    return finishCraRow(row, settings);
+  }
+
+  /**
+   * Build home-terminal round trips from the Time Book.
+   * A CRA absence starts at on-duty of the trip that leaves home and ends at
+   * off-duty of the trip that ties up back at the home terminal. Rest at the
+   * AFHT counts as time away. Same-duty turns that leave and return home in
+   * one logged trip are included when the destination is not the home terminal.
+   */
+  function craAbsencesFromBook(trips, settings, extras) {
+    settings = settings || {};
+    extras = extras || {};
+    var overrides = normalizeCraOverrides(extras.overrides || extras.craOverrides || {});
+    var manuals = normalizeCraManualTrips(extras.manualTrips || extras.craManualTrips || []);
+    var sorted = sortTrips(trips || []);
+    var out = [];
+    var i = 0;
+    var prevHome = true;
+    var home = craHomeName(settings);
+
+    while (i < sorted.length) {
+      var t = sorted[i];
+      if (!t || !t.onDuty) { i++; continue; }
+
+      var destAway = t.destination && (home ? !isHomePlace(t.destination, settings) : placeKey(t.destination) !== placeKey(t.origin));
+      var originHome = !home || !t.origin || isHomePlace(t.origin, settings) || prevHome;
+      var originAway = home ? (t.origin && !isHomePlace(t.origin, settings)) : (t.origin && t.destination && placeKey(t.origin) !== placeKey(t.destination) && isHomeTieUp(t));
+
+      if (isHomeTieUp(t) && t.offDuty && destAway && originHome) {
+        out.push(makeCraAbsence([t], settings, overrides, "round"));
+        prevHome = true;
+        i++;
+        continue;
+      }
+
+      if (t.terminalType === "away" || (!t.offDuty && prevHome && (destAway || t.terminalType === "away"))) {
+        var members = [t];
+        var j = i + 1;
+        var closed = !!t.offDuty && isHomeTieUp(t);
+        if (t.offDuty && t.terminalType === "away") {
+          closed = false;
+          while (j < sorted.length) {
+            var n = sorted[j];
+            members.push(n);
+            j++;
+            if (!n.offDuty) break;
+            if (isHomeTieUp(n)) { closed = true; break; }
+          }
+        }
+        out.push(makeCraAbsence(members, settings, overrides, closed ? "paired" : "open"));
+        prevHome = closed;
+        i = closed || !t.offDuty ? j : j;
+        if (!closed && t.offDuty) {
+          // consumed following trips until book end or open trip
+        }
+        continue;
+      }
+
+      if (isHomeTieUp(t) && t.offDuty && originAway && prevHome) {
+        out.push(makeCraAbsence([t], settings, overrides, "unpaired"));
+        prevHome = true;
+        i++;
+        continue;
+      }
+
+      if (t.offDuty) prevHome = isHomeTieUp(t);
+      i++;
+    }
+
+    manuals.forEach(function (m) { out.push(makeCraManualAbsence(m, settings)); });
+    return out.sort(function (a, b) { return String(a.onDuty).localeCompare(String(b.onDuty)); });
+  }
+
+  function craYears(rows) {
+    var years = {};
+    (rows || []).forEach(function (r) { if (r.year) years[r.year] = true; });
+    return Object.keys(years).sort().reverse();
+  }
+
+  function craFilterYear(rows, year) {
+    if (!year || year === "all") return (rows || []).slice();
+    return (rows || []).filter(function (r) { return String(r.year) === String(year); });
+  }
+
+  function craSummary(rows, year, settings) {
+    var list = craFilterYear(rows, year);
+    var counted = list.filter(function (r) { return !r.exclude && r.offDuty && r.hoursAway != null; });
+    var eligible = counted.filter(function (r) { return r.meals > 0; });
+    var hours = 0, meals = 0, gross = 0;
+    eligible.forEach(function (r) {
+      hours += r.hoursAway || 0;
+      meals += r.meals || 0;
+    });
+    counted.forEach(function (r) {
+      if (r.meals > 0) gross += r.gross || 0;
+    });
+    var rates = craRates(settings);
+    var afterReimb = Math.max(0, gross - rates.reimbursement);
+    var deductible = Math.round(afterReimb * (rates.deductionPct / 100) * 100) / 100;
+    var byAfht = {};
+    eligible.forEach(function (r) {
+      var key = r.afht || "AFHT";
+      if (!byAfht[key]) byAfht[key] = { afht: key, trips: 0, hoursAway: 0, meals: 0, gross: 0, deductible: 0, rows: [] };
+      byAfht[key].trips += 1;
+      byAfht[key].hoursAway += r.hoursAway || 0;
+      byAfht[key].meals += r.meals || 0;
+      byAfht[key].gross += r.gross || 0;
+      byAfht[key].rows.push(r);
+    });
+    var destinations = Object.keys(byAfht).sort(function (a, b) { return a.localeCompare(b); }).map(function (k) {
+      var g = byAfht[k];
+      g.hoursAway = Math.round(g.hoursAway * 100) / 100;
+      g.gross = Math.round(g.gross * 100) / 100;
+      g.deductible = Math.round(g.gross * (rates.deductionPct / 100) * 100) / 100;
+      return g;
+    });
+    return {
+      year: year || "all",
+      trips: eligible.length,
+      countedTrips: counted.length,
+      hoursAway: Math.round(hours * 100) / 100,
+      meals: meals,
+      gross: Math.round(gross * 100) / 100,
+      reimbursement: rates.reimbursement,
+      afterReimbursement: Math.round(afterReimb * 100) / 100,
+      deductible: deductible,
+      mealRate: rates.mealRate,
+      deductionPct: rates.deductionPct,
+      destinations: destinations,
+      rows: list,
+      openRows: list.filter(function (r) { return r.open || r.unpaired; })
+    };
+  }
+
+  function craToCSV(rows, year, settings) {
+    var sum = craSummary(rows, year, settings);
+    var lines = [];
+    lines.push(csvCell("RailRestCrew CRA TL2 simplified method log"));
+    lines.push(csvCell("Year") + "," + csvCell(sum.year === "all" ? "All years" : sum.year));
+    lines.push(csvCell("Meal rate (CAD)") + "," + csvCell(sum.mealRate.toFixed(2)));
+    lines.push(csvCell("Deduction percent") + "," + csvCell(String(sum.deductionPct)));
+    lines.push("");
+    lines.push(["Date", "Home on-duty", "AFHT / Destination", "Return date", "Home return off-duty", "Hours away", "Eligible meals", "Gross claim (CAD)", "Estimated deduction (CAD)", "Notes"].map(csvCell).join(","));
+    craFilterYear(rows, year).filter(function (r) { return r.offDuty && !r.exclude; }).forEach(function (r) {
+      lines.push([
+        r.onDate, r.onTime, r.afht, r.offDate, r.offTime,
+        r.hoursAway == null ? "" : r.hoursAway.toFixed(2),
+        String(r.meals),
+        r.gross.toFixed(2),
+        r.deductible.toFixed(2),
+        [r.notes, r.manual ? "Manual" : "", r.mealsOverride != null ? "Meals override" : "", r.overridden ? "Edited" : ""].filter(Boolean).join(" · ")
+      ].map(csvCell).join(","));
+    });
+    lines.push("");
+    lines.push(["AFHT / Destination", "Trips", "Hours away", "Eligible meals", "Gross claim (CAD)", "Estimated deduction (CAD)"].map(csvCell).join(","));
+    sum.destinations.forEach(function (d) {
+      lines.push([d.afht, String(d.trips), d.hoursAway.toFixed(2), String(d.meals), d.gross.toFixed(2), d.deductible.toFixed(2)].map(csvCell).join(","));
+    });
+    lines.push("");
+    lines.push(["Totals", String(sum.trips), sum.hoursAway.toFixed(2), String(sum.meals), sum.gross.toFixed(2), sum.deductible.toFixed(2)].map(csvCell).join(","));
+    if (sum.reimbursement) {
+      lines.push(csvCell("Non-taxable reimbursement") + "," + csvCell(sum.reimbursement.toFixed(2)));
+      lines.push(csvCell("Gross after reimbursement") + "," + csvCell(sum.afterReimbursement.toFixed(2)));
+      lines.push(csvCell("Estimated deductible claim") + "," + csvCell(sum.deductible.toFixed(2)));
+    }
+    lines.push("");
+    lines.push(csvCell("Estimator based on CRA Simplified Method (Form TL2) guidelines for convenience — verify with your tax preparer or CRA before filing."));
+    return "\uFEFF" + lines.join("\r\n") + "\r\n";
   }
 
   return {
@@ -1262,6 +1744,19 @@
     readBackup: readBackup,
     groupKey: groupKey,
     groupLabel: groupLabel,
+    CRA_DEFAULTS: CRA_DEFAULTS,
+    craRates: craRates,
+    craMealsVisible: craMealsVisible,
+    craMealsFromHours: craMealsFromHours,
+    craClaimAmounts: craClaimAmounts,
+    normalizeCraManualTrip: normalizeCraManualTrip,
+    normalizeCraManualTrips: normalizeCraManualTrips,
+    normalizeCraOverrides: normalizeCraOverrides,
+    craAbsencesFromBook: craAbsencesFromBook,
+    craYears: craYears,
+    craFilterYear: craFilterYear,
+    craSummary: craSummary,
+    craToCSV: craToCSV,
     RULESETS: RULESETS,
     RULESET_IDS: RULESET_IDS,
     resolveRules: resolveRules,

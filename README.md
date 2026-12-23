@@ -21,6 +21,9 @@ Rulebooks are reference presets — always verify against your local collective 
   Leave the off-duty time blank to start an open trip; **Tie up now** on Status finishes it.
 - **Time Book** – ledger grouped by month or semi-monthly (1–15 / 16–end), search, short-claim filter, tap a trip to edit or delete,
   CSV export, print. On phones the ledger shows as cards.
+- **CRA Meals (TL2)** – Canadian simplified-method meal claim estimator. Builds round trips from home-terminal on-duty to
+  home return off-duty, groups them by AFHT, and totals eligible meals for the tax year. Shown by default for Canada; can be
+  turned on or hidden in Settings.
 - **Rules** – plain summary of the active rulebook (Canada DRPR by default).
 - **Settings** – optional home terminal, pay estimate (hourly, per mile, or per trip; rates blank by default), reset minimum 32/36 h,
   optional call lead, clock format, JSON backup/restore, CSV export, example trips, delete all.
@@ -37,6 +40,7 @@ Rulebooks are reference presets — always verify against your local collective 
 ## Tests
 `node tests/ux.test.js`
 `node tests/rulesets.test.js`
+`node tests/cra.test.js`
 
 ## Files
 index.html, styles.css, rules.js (DRPR engine from Canadian Crew Log), engine.js (Time Book logic), app.js (screens),
@@ -56,6 +60,14 @@ Not affiliated with any railway, regulator or union. Not an official timeslip, c
   as entered wall-clock times in the selected zone; durations are true elapsed hours across daylight-saving changes.
 - Header badge shows railroad (if set), active ruleset and time-zone label.
 - Tests: `node tests/ux.test.js`.
+
+## v1.11 — CRA TL2 simplified meal claims
+- **CRA Meals (TL2)** tab for the simplified method in Guide T4044 and Form TL2: $23 CAD per meal by default, one meal after
+  every 4 hours away from the home terminal, maximum 3 meals per 24-hour period from departure, and a 50% deduction estimate
+  for railway / standard transport employees. Meal rate and deduction percent are editable in Settings.
+- Round trips are built from logged Time Book trips (on-duty leaving home through off-duty back at home) and grouped by AFHT.
+  Manual round trips can be added in the Meals view. CSV export and a printable TL2 summary are included.
+- Estimator only — verify with a tax preparer or CRA before filing.
 
 ## v1.10 — Worldwide rulebooks
 - Status, Rules and Settings have a **Country / rest rulebook** selector. Canada DRPR stays the default, so existing Canadian users see the same calculations.
