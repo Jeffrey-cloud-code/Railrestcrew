@@ -10,7 +10,8 @@
     ruleset: "ca", timeZone: "", railroad: "", customCountry: "",
     customMaxDuty: "", customRestHome: "", customRestAway: "", customCap7: "", customCap28: "", customCapMode: "rolling", customResetHours: "",
     auMaxDuty: "", auRestHome: "", auRestAway: "", nzMaxDuty: "", nzRestHome: "", nzRestAway: "",
-    distanceUnit: "auto"
+    distanceUnit: "auto",
+    craMealsVisible: "auto", craMealRate: 23, craDeductionPct: 50, craReimbursement: ""
   };
   var RAILROAD_OPTIONS = ["CPKC", "CN", "VIA Rail", "BNSF", "Union Pacific (UP)", "CSX", "Norfolk Southern (NS)", "Amtrak", "Network Rail", "Aurizon", "Pacific National", "KiwiRail"];
   var RULESET_OPTIONS = [
@@ -22,12 +23,13 @@
     ["custom", "Custom / Worldwide — set your own limits"]
   ];
 
-  var state = { trips: [], settings: Object.assign({}, DEFAULT_SETTINGS), crewRoster: [] };
+  var state = { trips: [], settings: Object.assign({}, DEFAULT_SETTINGS), crewRoster: [], craManualTrips: [], craOverrides: {} };
   var deferredInstall = null;
   var view = "now";
   var editingId = null;
   var filters = { q: "", shortOnly: false };
   var draft = null;
+  var craUi = { year: "", expanded: {}, editId: null, adding: false, draft: null };
 
   // ---------- storage ----------
   function load() {
@@ -40,11 +42,16 @@
       state.settings.clock24 = true;
       if (!E.RULESETS[state.settings.ruleset]) state.settings.ruleset = "ca";
       state.crewRoster = obj.crewRoster || [];
+      state.craManualTrips = obj.craManualTrips || [];
+      state.craOverrides = obj.craOverrides || {};
     } catch (e) { console.warn("Could not read saved Time Book", e); }
   }
   function save() {
     try {
-      localStorage.setItem(KEY, JSON.stringify(E.packBook({ trips: state.trips, settings: state.settings, crewRoster: state.crewRoster })));
+      localStorage.setItem(KEY, JSON.stringify(E.packBook({
+        trips: state.trips, settings: state.settings, crewRoster: state.crewRoster,
+        craManualTrips: state.craManualTrips, craOverrides: state.craOverrides
+      })));
       return true;
     } catch (e) { toast("Could not save — storage may be full or blocked."); return false; }
   }
@@ -327,6 +334,17 @@
       h += '<div class="card recent"><h2>Recent trips</h2>' + recent.map(function (t) { return tripCard(t, true); }).join("") +
         '<div class="actions"><button class="btn secondary small" data-view="book">Open Time Book</button></div>' + removeExamplesBtn() + '</div>';
     }
+    if (E.craMealsVisible(state.settings) && state.trips.length) {
+      var craRows = craBookRows();
+      var craYear = String(now.getFullYear());
+      var craSum = E.craSummary(craRows, craYear, state.settings);
+      h += '<div class="card"><h2>CRA meals (TL2)</h2>' +
+        '<p class="small" style="margin-top:0">' + craYear + ': <b>' + craSum.trips + '</b> eligible trip' + (craSum.trips === 1 ? "" : "s") +
+        ' · <b>' + craSum.meals + '</b> meal' + (craSum.meals === 1 ? "" : "s") +
+        ' · gross ' + money(craSum.gross) + ' · est. deductible ' + money(craSum.deductible) + '.</p>' +
+        '<div class="actions" style="margin-top:8px"><button class="btn secondary small" data-view="cra">Open CRA Meals</button></div></div>';
+    }
+
     h += privacyNote();
     return h;
   }
@@ -739,7 +757,9 @@
       '<label class="check"><input type="checkbox" id="shortOnly"' + (filters.shortOnly ? " checked" : "") + '> Short claims</label></div>' +
       '<div class="actions no-print" style="margin-top:0"><button class="btn small" data-view="log">＋ Log trip</button>' +
       '<button class="btn secondary small" data-action="csv"' + (all.length ? "" : " disabled") + '>Export CSV</button>' +
-      '<button class="btn secondary small" data-action="print">Print</button></div>' + removeExamplesBtn() + '</div>';
+      '<button class="btn secondary small" data-action="print">Print</button>' +
+      (E.craMealsVisible(state.settings) ? '<button class="btn secondary small" data-view="cra">CRA Meals</button>' : '') +
+      '</div>' + removeExamplesBtn() + '</div>';
     h += hoursWorkedCard(false);
     if (!all.length) return h + '<div class="card empty">No trips yet. Tap <b>Log trip</b> to start your Time Book.</div>' + disclaimer();
     if (!list.length) return h + '<div class="card empty">No trips match.</div>';
@@ -940,7 +960,8 @@
       '<p class="small muted" id="stub-msg" style="margin:6px 0 0">Enter gross pay and either hours or miles. Uses the 12.5 mph basis.</p></details></div>' +
       (rsid === "ca" ? '<div class="field"><label for="resetHours">Reset break minimum</label><select id="resetHours" name="resetHours"><option value="32"' + (Number(s.resetHours) !== 36 ? " selected" : "") + '>32 h (DRPR freight)</option><option value="36"' + (Number(s.resetHours) === 36 ? " selected" : "") + '>36 h</option></select></div>' : '') +
       field("callLeadMinutes", "Call lead (minutes, optional)", '<input type="number" step="5" min="0" max="720" inputmode="numeric" id="callLeadMinutes" name="callLeadMinutes" value="' + v("callLeadMinutes") + '" placeholder="e.g. 120">', "Optional. Shows earliest call = available − lead.") +
-      '</div><div class="actions"><button class="btn" type="submit">Save settings</button></div></form>' +
+      '</div>' + craSettingsFields(s) +
+      '<div class="actions"><button class="btn" type="submit">Save settings</button></div></form>' +
 
       '<div class="card"><h2>Backup &amp; restore</h2><p class="small muted">Your Time Book is saved automatically in this browser on this device. Nothing is uploaded. Clearing browser data removes it, so download a backup now and then.</p>' +
       '<div class="actions"><button class="btn secondary" data-action="backup">Download JSON backup</button>' +
@@ -995,6 +1016,222 @@
     }).filter(function (t) { return R.parseLocal(t.offDuty) <= new Date(); });
   }
 
+  // ---------- CRA Meals (TL2) ----------
+  function craBookRows() {
+    return E.craAbsencesFromBook(state.trips, state.settings, {
+      craManualTrips: state.craManualTrips,
+      craOverrides: state.craOverrides
+    });
+  }
+  function craDisclaimer() {
+    return '<p class="cra-disclaimer">Estimator based on CRA Simplified Method (Form TL2) guidelines for convenience — verify with your tax preparer or CRA before filing.</p>';
+  }
+  function craSettingsFields(s) {
+    var vis = s.craMealsVisible || "auto";
+    return '<h3>CRA meals (TL2)</h3><div class="grid">' +
+      '<div class="field full"><label for="craMealsVisible">Show CRA Meals (TL2)</label><select id="craMealsVisible" name="craMealsVisible">' +
+        '<option value="auto"' + (vis === "auto" ? " selected" : "") + '>Auto (on for Canada)</option>' +
+        '<option value="on"' + (vis === "on" ? " selected" : "") + '>Always show</option>' +
+        '<option value="off"' + (vis === "off" ? " selected" : "") + '>Hide</option></select>' +
+        '<span class="hint">Canadian crews see this by default. Anyone can turn it on or hide it. Meal claims stay on this device.</span></div>' +
+      field("craMealRate", "Simplified meal rate ($ CAD)", '<input type="number" step="0.01" min="0" inputmode="decimal" id="craMealRate" name="craMealRate" value="' + esc(s.craMealRate == null ? 23 : s.craMealRate) + '">', "CRA T4044 simplified method. Default $23 per meal, including sales tax.") +
+      field("craDeductionPct", "Deduction percent", '<input type="number" step="1" min="0" max="100" inputmode="decimal" id="craDeductionPct" name="craDeductionPct" value="' + esc(s.craDeductionPct == null ? 50 : s.craDeductionPct) + '">', "Railway and standard transport employees: 50%. Change this if CRA updates the rate.") +
+      field("craReimbursement", "Non-taxable meal allowance / reimbursement ($)", '<input type="number" step="0.01" min="0" inputmode="decimal" id="craReimbursement" name="craReimbursement" value="' + esc(s.craReimbursement == null ? "" : s.craReimbursement) + '" placeholder="0.00">', "Optional. Subtracted from the yearly gross claim before the deduction percent.", true) +
+      '</div>';
+  }
+  function craYearOptions(rows, selected) {
+    var years = E.craYears(rows);
+    var nowY = String(nowZ().getFullYear());
+    if (years.indexOf(nowY) < 0) years.unshift(nowY);
+    var html = '<option value="all"' + (selected === "all" ? " selected" : "") + '>All years</option>';
+    years.forEach(function (y) {
+      html += '<option value="' + esc(y) + '"' + (selected === y ? " selected" : "") + '>' + esc(y) + '</option>';
+    });
+    return html;
+  }
+  function craHoursText(h) {
+    if (h == null || isNaN(h)) return "—";
+    return E.formatHours(h, { withDecimal: true });
+  }
+  function craBlankDraft() {
+    return { onDate: todayStr(), onTime: "", offDate: "", offTime: "", afht: "", mealsOverride: "", notes: "" };
+  }
+  function craReturnText(row) {
+    if (!row.offTime) return "…";
+    if (row.offDate && row.onDate && row.offDate !== row.onDate) return row.offDate.slice(5) + " " + row.offTime;
+    return row.offTime;
+  }
+  function craEditForm(row) {
+    var d = craUi.draft || row;
+    return '<form id="cra-edit-form" class="cra-edit" autocomplete="off" data-cra-id="' + esc(row.id) + '">' +
+      '<div class="grid">' +
+      field("craOnDate", "Home on-duty date", '<input type="date" id="craOnDate" name="onDate" value="' + esc(d.onDate || "") + '">') +
+      field("craOnTime", "Home on-duty time", timeInput("craOnTime", d.onTime || "", "06:00")) +
+      field("craOffDate", "Home return date", '<input type="date" id="craOffDate" name="offDate" value="' + esc(d.offDate || "") + '">') +
+      field("craOffTime", "Home return off-duty", timeInput("craOffTime", d.offTime || "", "16:00")) +
+      field("craAfht", "AFHT / destination", '<input type="text" id="craAfht" name="afht" value="' + esc(d.afht || "") + '">', "", true) +
+      field("craMeals", "Meals override (optional)", '<input type="number" min="0" step="1" inputmode="numeric" id="craMeals" name="meals" value="' + esc(d.mealsOverride == null ? "" : d.mealsOverride) + '" placeholder="Auto">') +
+      field("craNotes", "Notes", '<input type="text" id="craNotes" name="notes" value="' + esc(d.notes || "") + '">', "", true) +
+      '<div class="field full"><label class="check"><input type="checkbox" name="exclude"' + (d.exclude ? " checked" : "") + '> Exclude from claim</label></div>' +
+      '</div><div class="actions"><button class="btn small" type="submit">Save trip claim</button>' +
+      '<button class="btn secondary small" type="button" data-action="cra-edit-cancel">Cancel</button>' +
+      (row.manual ? '<button class="btn danger small" type="button" data-action="cra-manual-delete" data-id="' + esc(row.manualId) + '">Delete manual trip</button>' :
+        '<button class="btn secondary small" type="button" data-action="cra-override-clear" data-id="' + esc(row.id) + '">Reset to Time Book</button>') +
+      '</div></form>';
+  }
+  function craTripCard(row) {
+    var flags = [];
+    if (row.demo) flags.push("Example");
+    if (row.manual) flags.push("Manual");
+    if (row.open) flags.push("Still away / not returned");
+    if (row.unpaired) flags.push("Return logged without outbound");
+    if (row.overridden) flags.push("Edited");
+    if (row.mealsOverride != null) flags.push("Meals override");
+    if (row.exclude) flags.push("Excluded");
+    var h = '<div class="cra-trip' + (row.open ? " open" : "") + (row.exclude ? " excluded" : "") + '">' +
+      '<div class="r1"><span>' + esc(row.onDate) + ' · ' + esc(row.afht) + '</span><span class="mono">' + (row.open ? "open" : row.meals + " meal" + (row.meals === 1 ? "" : "s")) + '</span></div>' +
+      '<div class="r2"><span>Home on-duty <span class="mono">' + esc(row.onTime) + '</span></span>' +
+      '<span>Return off-duty <span class="mono">' + esc(craReturnText(row)) + '</span></span>' +
+      '<span>' + craHoursText(row.hoursAway) + '</span>' +
+      (row.open ? "" : '<span>Gross ' + money(row.gross) + '</span><span>Est. ' + money(row.deductible) + '</span>') +
+      '</div>' +
+      (flags.length ? '<div class="flags">' + esc(flags.join(" · ")) + '</div>' : '') +
+      (row.notes ? '<div class="small muted">' + esc(row.notes) + '</div>' : '') +
+      '<div class="card-actions no-print"><button type="button" class="btn small secondary" data-action="cra-edit" data-id="' + esc(row.id) + '">Edit claim</button></div>' +
+      '</div>';
+    return h;
+  }
+  function renderCra() {
+    if (!E.craMealsVisible(state.settings)) {
+      return '<div class="card empty">CRA Meals (TL2) is hidden. Turn it on in Settings → CRA meals.</div>' + disclaimer();
+    }
+    var rows = craBookRows();
+    var years = E.craYears(rows);
+    var thisYear = String(nowZ().getFullYear());
+    if (!craUi.year) craUi.year = years.indexOf(thisYear) >= 0 || !years.length ? thisYear : years[0];
+    var sum = E.craSummary(rows, craUi.year, state.settings);
+    var yearRows = E.craFilterYear(rows, craUi.year);
+    var rrName = (state.settings.railroad || "").trim();
+    var h = '<div class="print-head">RailRestCrew CRA TL2 Simplified Method · ' + (craUi.year === "all" ? "All years" : craUi.year) +
+      (rrName ? " · " + esc(rrName) : "") + (state.settings.homeTerminal ? " · Home terminal " + esc(state.settings.homeTerminal) : "") + '</div>';
+    h += '<div class="card"><h2>CRA Meals (TL2)</h2>' +
+      '<p class="small muted" style="margin-top:0">Simplified method for railway and transport crews: $' + Number(sum.mealRate).toFixed(2) +
+      ' per meal, 1 meal after every 4 hours away, max 3 meals per 24 hours from home-terminal on-duty. Estimated deduction ' +
+      sum.deductionPct + '%.</p>' +
+      '<div class="toolbar no-print"><label class="lbl" for="craYear">Tax year</label><select id="craYear" aria-label="Tax year">' +
+      craYearOptions(rows, craUi.year) + '</select></div>' +
+      '<div class="cra-kpis">' +
+        '<div class="hw-cell"><div class="k">Eligible trips</div><div class="v mono">' + sum.trips + '</div></div>' +
+        '<div class="hw-cell"><div class="k">Hours away</div><div class="v mono">' + (sum.hoursAway ? sum.hoursAway.toFixed(1) : "0") + '</div></div>' +
+        '<div class="hw-cell"><div class="k">Eligible meals</div><div class="v mono">' + sum.meals + '</div></div>' +
+        '<div class="hw-cell"><div class="k">Gross claim</div><div class="v mono">' + money(sum.gross) + '</div></div>' +
+        '<div class="hw-cell"><div class="k">Est. deductible</div><div class="v mono">' + money(sum.deductible) + '</div><div class="s">' + sum.deductionPct + '% of claim</div></div>' +
+      '</div>' +
+      (sum.reimbursement ? '<p class="cra-note">Non-taxable reimbursement ' + money(sum.reimbursement) + ' subtracted before the deduction percent.</p>' : '') +
+      '<p class="cra-note">Hours away run from on-duty at the home terminal to off-duty when you get back. Rest at the AFHT counts as time away. Round trips are built from your Time Book so you do not enter them twice.</p>' +
+      '<div class="actions no-print" style="margin-top:10px">' +
+        '<button class="btn secondary small" data-action="cra-csv"' + (sum.trips ? "" : " disabled") + '>Export CSV</button>' +
+        '<button class="btn secondary small" data-action="print">Print TL2 summary</button>' +
+        '<button class="btn small" data-action="cra-add">＋ Manual trip</button>' +
+      '</div></div>';
+
+    if (craUi.adding) {
+      var d = craUi.draft || craBlankDraft();
+      h += '<form id="cra-manual-form" class="card" autocomplete="off"><h2>Add manual round trip</h2>' +
+        '<p class="small muted">Punch home on-duty, home return off-duty, and the AFHT. Use this if a trip is missing from the Time Book.</p><div class="grid">' +
+        field("craManOnDate", "Home on-duty date", '<input type="date" id="craManOnDate" name="onDate" value="' + esc(d.onDate) + '">') +
+        field("craManOnTime", "Home on-duty time", timeInput("craManOnTime", d.onTime, "06:00")) +
+        field("craManOffDate", "Home return date", '<input type="date" id="craManOffDate" name="offDate" value="' + esc(d.offDate) + '">') +
+        field("craManOffTime", "Home return off-duty", timeInput("craManOffTime", d.offTime, "16:00")) +
+        field("craManAfht", "AFHT / destination", '<input type="text" id="craManAfht" name="afht" value="' + esc(d.afht) + '" placeholder="e.g. away terminal">', "", true) +
+        field("craManMeals", "Meals override (optional)", '<input type="number" min="0" step="1" id="craManMeals" name="meals" value="' + esc(d.mealsOverride) + '" placeholder="Auto">') +
+        field("craManNotes", "Notes", '<input type="text" id="craManNotes" name="notes" value="' + esc(d.notes) + '">', "", true) +
+        '</div><div class="actions"><button class="btn" type="submit">Save manual trip</button>' +
+        '<button class="btn secondary" type="button" data-action="cra-add-cancel">Cancel</button></div></form>';
+    }
+
+    h += '<div class="card"><h2>Annual summary by AFHT</h2>';
+    if (!sum.destinations.length) {
+      h += '<p class="empty" style="padding:12px 0">No eligible round trips for this year yet. Log an outbound trip that ties up at an AFHT and the return that ties up at home, or add a manual trip.</p>';
+    } else {
+      h += '<div class="cra-table-wrap table-wrap"><table class="cra-table"><thead><tr><th>AFHT / Destination</th><th class="n">Trips</th><th class="n">Hours away</th><th class="n">Meals</th><th class="n">Gross</th><th class="n">Est. deduction</th></tr></thead><tbody>';
+      sum.destinations.forEach(function (g) {
+        h += '<tr data-action="cra-expand" data-afht="' + esc(g.afht) + '"><td>' + esc(g.afht) + '</td><td class="n">' + g.trips + '</td><td class="n">' + g.hoursAway.toFixed(2) +
+          '</td><td class="n">' + g.meals + '</td><td class="n">' + money(g.gross) + '</td><td class="n">' + money(g.deductible) + '</td></tr>';
+      });
+      h += '<tr><td><b>Total</b></td><td class="n"><b>' + sum.trips + '</b></td><td class="n"><b>' + sum.hoursAway.toFixed(2) + '</b></td><td class="n"><b>' + sum.meals +
+        '</b></td><td class="n"><b>' + money(sum.gross) + '</b></td><td class="n"><b>' + money(sum.deductible) + '</b></td></tr></tbody></table></div>';
+      sum.destinations.forEach(function (g) {
+        var open = !!craUi.expanded[g.afht];
+        h += '<div class="cra-afht"><div class="cra-afht-head" data-action="cra-expand" data-afht="' + esc(g.afht) + '"><div><h3>' + esc(g.afht) + '</h3>' +
+          '<div class="small muted">' + g.trips + ' trip' + (g.trips === 1 ? "" : "s") + ' · ' + g.meals + ' meals</div></div>' +
+          '<div class="tot">' + money(g.gross) + '<br>' + money(g.deductible) + ' deductible<br><span class="no-print">' + (open ? "Hide trips" : "Show trips") + '</span></div></div>';
+        if (open) h += '<div class="cra-cards">' + g.rows.map(craTripCard).join("") + '</div>' +
+          '<div class="cra-table-wrap"><table class="cra-table"><thead><tr><th>Date</th><th>On duty</th><th>Return off</th><th class="n">Hours</th><th class="n">Meals</th><th class="n">Claim</th><th>Notes</th></tr></thead><tbody>' +
+          g.rows.map(function (r) {
+            return '<tr><td class="mono">' + esc(r.onDate) + '</td><td class="mono">' + esc(r.onTime) + '</td><td class="mono">' + esc(r.offDate + " " + r.offTime) +
+              '</td><td class="n">' + (r.hoursAway == null ? "" : r.hoursAway.toFixed(2)) + '</td><td class="n">' + r.meals + '</td><td class="n">' + money(r.gross) +
+              '</td><td>' + esc(r.notes || "") + '</td></tr>';
+          }).join("") + '</tbody></table></div>';
+        h += '</div>';
+      });
+    }
+    h += '</div>';
+
+    if (craUi.editId) {
+      var editing = yearRows.filter(function (r) { return r.id === craUi.editId; })[0] || rows.filter(function (r) { return r.id === craUi.editId; })[0];
+      if (editing) h += '<div class="card no-print"><h2>Edit trip claim</h2><p class="small muted" style="margin-top:0">' + esc(editing.onDate) + ' · ' + esc(editing.afht) + '</p>' + craEditForm(editing) + '</div>';
+    }
+
+    h += '<div class="card"><h2>Per-trip breakdown</h2>';
+    if (!yearRows.length) h += '<p class="empty" style="padding:12px 0">No CRA trips in this year.</p>';
+    else {
+      h += '<div class="cra-table-wrap table-wrap"><table class="cra-table"><thead><tr><th>Date</th><th>AFHT</th><th>Home on-duty</th><th>Home return</th><th class="n">Elapsed</th><th class="n">Meals</th><th class="n">Claim</th><th>Notes</th><th class="no-print">Edit</th></tr></thead><tbody>';
+      yearRows.forEach(function (r) {
+        h += '<tr class="' + (r.open ? "open" : "") + '"><td class="mono">' + esc(r.onDate) + '</td><td>' + esc(r.afht) + '</td><td class="mono">' + esc(r.onTime) +
+          '</td><td class="mono">' + (r.offDuty ? esc((r.offDate || "") + " " + r.offTime) : "still away") + '</td><td class="n">' + (r.hoursAway == null ? "" : r.hoursAway.toFixed(2)) +
+          '</td><td class="n">' + (r.open ? "—" : r.meals) + '</td><td class="n">' + (r.open ? "—" : money(r.gross)) + '</td><td>' + esc([r.notes, r.manual ? "Manual" : "", r.overridden ? "Edited" : "", r.mealsOverride != null ? "Meals override" : "", r.exclude ? "Excluded" : ""].filter(Boolean).join(" · ")) +
+          '</td><td class="no-print"><button type="button" class="btn small secondary" data-action="cra-edit" data-id="' + esc(r.id) + '">Edit</button></td></tr>';
+      });
+      h += '</tbody></table></div><div class="cra-cards">' + yearRows.map(craTripCard).join("") + '</div>';
+    }
+    h += '</div>' + craDisclaimer() + disclaimer();
+    return h;
+  }
+  function paintCraNav() {
+    var btn = document.getElementById("nav-cra");
+    var nav = document.querySelector(".bottomnav");
+    var show = E.craMealsVisible(state.settings);
+    if (btn) btn.hidden = !show;
+    if (nav) nav.classList.toggle("nav-6", !!show);
+    if (!show && view === "cra") view = "settings";
+  }
+  function craFormValue(form, ids) {
+    for (var i = 0; i < ids.length; i++) {
+      var el = form.querySelector("#" + ids[i]) || form.querySelector('[name="' + ids[i] + '"]');
+      if (el) return el.value;
+    }
+    return "";
+  }
+  function readCraForm(form) {
+    var onTime = craFormValue(form, ["craOnTime", "craManOnTime", "onTime"]);
+    var offTime = craFormValue(form, ["craOffTime", "craManOffTime", "offTime"]);
+    var meals = craFormValue(form, ["craMeals", "craManMeals", "meals"]);
+    var excludeEl = form.querySelector('[name="exclude"]');
+    var o = {
+      onDate: craFormValue(form, ["craOnDate", "craManOnDate", "onDate"]),
+      onTime: normalizeTime(onTime) || onTime,
+      offDate: craFormValue(form, ["craOffDate", "craManOffDate", "offDate"]),
+      offTime: normalizeTime(offTime) || offTime,
+      afht: String(craFormValue(form, ["craAfht", "craManAfht", "afht"]) || "").trim(),
+      mealsOverride: meals,
+      notes: String(craFormValue(form, ["craNotes", "craManNotes", "notes"]) || "").trim(),
+      exclude: !!(excludeEl && excludeEl.checked)
+    };
+    if (o.mealsOverride === "" || o.mealsOverride == null) o.mealsOverride = null;
+    return o;
+  }
+
   // ---------- routing ----------
   function go(v) {
     view = v;
@@ -1009,7 +1246,8 @@
     if (banner && banner.parentNode) banner.parentNode.removeChild(banner);
     applyZone();
     E.setRules(rules());
-    var html = view === "now" ? renderNow() : view === "log" ? renderLog() : view === "book" ? renderBook() : view === "rules" ? renderRules() : renderSettings();
+    paintCraNav();
+    var html = view === "now" ? renderNow() : view === "log" ? renderLog() : view === "book" ? renderBook() : view === "cra" ? renderCra() : view === "rules" ? renderRules() : renderSettings();
     app.innerHTML = html;
     if (banner) app.insertBefore(banner, app.firstChild);
     $all(".bottomnav button").forEach(function (b) { b.classList.toggle("active", b.dataset.view === view); });
@@ -1171,8 +1409,39 @@
       download("RailRestCrew-TimeBook-" + todayStr() + ".csv", E.toCSV(state.trips, state.settings), "text/csv;charset=utf-8");
       toast("CSV downloaded");
     } else if (a === "backup") {
-      download("RailRestCrew-backup-" + todayStr() + ".json", E.makeBackup({ trips: state.trips, settings: state.settings, crewRoster: state.crewRoster }), "application/json");
+      download("RailRestCrew-backup-" + todayStr() + ".json", E.makeBackup({
+        trips: state.trips, settings: state.settings, crewRoster: state.crewRoster,
+        craManualTrips: state.craManualTrips, craOverrides: state.craOverrides
+      }), "application/json");
       toast("Backup downloaded");
+    } else if (a === "cra-csv") {
+      download("RailRestCrew-CRA-TL2-" + (craUi.year || todayStr()) + ".csv", E.craToCSV(craBookRows(), craUi.year || "all", state.settings), "text/csv;charset=utf-8");
+      toast("CRA TL2 CSV downloaded");
+    } else if (a === "cra-add") {
+      craUi.adding = true; craUi.editId = null; craUi.draft = craBlankDraft(); render();
+    } else if (a === "cra-add-cancel") {
+      craUi.adding = false; craUi.draft = null; render();
+    } else if (a === "cra-edit") {
+      var er = craBookRows().filter(function (x) { return x.id === act.dataset.id; })[0];
+      craUi.editId = act.dataset.id; craUi.adding = false;
+      craUi.draft = er ? { onDate: er.onDate, onTime: er.onTime, offDate: er.offDate, offTime: er.offTime, afht: er.afht, mealsOverride: er.mealsOverride, notes: er.notes, exclude: er.exclude } : null;
+      render();
+      var editForm = document.getElementById("cra-edit-form");
+      if (editForm) { try { editForm.scrollIntoView({ block: "start" }); } catch (e) { editForm.scrollIntoView(true); } }
+    } else if (a === "cra-edit-cancel") {
+      craUi.editId = null; craUi.draft = null; render();
+    } else if (a === "cra-expand") {
+      var af = act.dataset.afht;
+      craUi.expanded[af] = !craUi.expanded[af];
+      render();
+    } else if (a === "cra-override-clear") {
+      delete state.craOverrides[act.dataset.id];
+      craUi.editId = null; craUi.draft = null;
+      save(); toast("Claim reset to Time Book times"); render();
+    } else if (a === "cra-manual-delete") {
+      state.craManualTrips = state.craManualTrips.filter(function (t) { return t.id !== act.dataset.id; });
+      craUi.editId = null; craUi.draft = null;
+      save(); toast("Manual trip deleted"); render();
     } else if (a === "print") {
       window.print();
     } else if (a === "demo") {
@@ -1184,7 +1453,8 @@
       save(); toast("Example trips removed"); render();
     } else if (a === "wipe") {
       if (confirm("Delete ALL trips from this device? Download a backup first if you want to keep them.")) {
-        state.trips = []; save(); toast("All trips deleted"); render();
+        state.trips = []; state.craManualTrips = []; state.craOverrides = {};
+        save(); toast("All trips deleted"); render();
       }
     }
   });
@@ -1206,6 +1476,7 @@
   document.addEventListener("change", function (ev) {
     if (ev.target.id === "shortOnly") { filters.shortOnly = ev.target.checked; render(); }
     if (ev.target.id === "groupMode") { state.settings.groupMode = ev.target.value; save(); render(); }
+    if (ev.target.id === "craYear") { craUi.year = ev.target.value; render(); }
     if (ev.target.id === "restore") {
       var file = ev.target.files && ev.target.files[0];
       if (!file) return;
@@ -1225,6 +1496,15 @@
           if (!E.RULESETS[state.settings.ruleset]) state.settings.ruleset = "ca";
           if (merge) state.crewRoster = E.mergeRoster(data.crewRoster || [], state.crewRoster);
           else state.crewRoster = (data.crewRoster || []).slice();
+          if (merge) {
+            var manIds = {};
+            state.craManualTrips.forEach(function (t) { manIds[t.id] = true; });
+            state.craManualTrips = state.craManualTrips.concat((data.craManualTrips || []).filter(function (t) { return !manIds[t.id]; }));
+            state.craOverrides = Object.assign({}, data.craOverrides || {}, state.craOverrides);
+          } else {
+            state.craManualTrips = (data.craManualTrips || []).slice();
+            state.craOverrides = Object.assign({}, data.craOverrides || {});
+          }
           save(); toast("Restored " + data.trips.length + " trips"); go("book");
         } catch (e) { alert("Could not restore: " + e.message); }
       };
@@ -1242,7 +1522,54 @@
       s.shiftDiff = f.get("shiftDiff") === "on";
       s.resetHours = Number(f.get("resetHours")) === 36 ? 36 : 32;
       s.clock24 = true;
+      s.craMealsVisible = ["auto", "on", "off"].indexOf(f.get("craMealsVisible")) >= 0 ? f.get("craMealsVisible") : "auto";
+      s.craMealRate = (f.get("craMealRate") || "").trim();
+      s.craDeductionPct = (f.get("craDeductionPct") || "").trim();
+      s.craReimbursement = (f.get("craReimbursement") || "").trim();
+      state.settings = E.migrateSettings(s);
       save(); toast("Settings saved"); render();
+    }
+    if (ev.target.id === "cra-manual-form") {
+      var man = readCraForm(ev.target);
+      if (!man.onDate || !validTime(man.onTime) || !validTime(man.offTime) || !man.afht) {
+        toast("Enter home on-duty, return off-duty, and AFHT.");
+        return;
+      }
+      man.id = E.uid();
+      var manNorm = E.normalizeCraManualTrip(man);
+      if (!manNorm.offDuty || manNorm.offDuty <= manNorm.onDuty) {
+        toast("Home return must be after on-duty at the home terminal.");
+        return;
+      }
+      state.craManualTrips.push(manNorm);
+      craUi.adding = false; craUi.draft = null;
+      save(); toast("Manual CRA trip saved"); render();
+      return;
+    }
+    if (ev.target.id === "cra-edit-form") {
+      var edit = readCraForm(ev.target);
+      var cid = ev.target.getAttribute("data-cra-id") || "";
+      if (!edit.onDate || !validTime(edit.onTime)) { toast("Enter the home on-duty date and time."); return; }
+      if (edit.offTime && !validTime(edit.offTime)) { toast("Enter a valid return off-duty time."); return; }
+      if (edit.offTime) {
+        var probe = E.normalizeCraManualTrip(edit);
+        if (!probe.offDuty || probe.offDuty <= probe.onDuty) { toast("Home return must be after on-duty at the home terminal."); return; }
+      }
+      if (cid.indexOf("man:") === 0) {
+        var mid = cid.slice(4);
+        state.craManualTrips = state.craManualTrips.map(function (t) {
+          if (t.id !== mid) return t;
+          return E.normalizeCraManualTrip(Object.assign({}, t, edit, { id: mid, mealsOverride: edit.mealsOverride }));
+        });
+      } else {
+        state.craOverrides[cid] = {
+          onDate: edit.onDate, onTime: edit.onTime, offDate: edit.offDate, offTime: edit.offTime,
+          afht: edit.afht, meals: edit.mealsOverride, notes: edit.notes, exclude: edit.exclude
+        };
+      }
+      craUi.editId = null; craUi.draft = null;
+      save(); toast("CRA trip claim updated"); render();
+      return;
     }
     if (ev.target.id === "rules-form") {
       syncAllHm(ev.target);
@@ -1555,6 +1882,7 @@
   load();
   applyZone();
   if (location.hash === "#book") view = "book";
+  if (location.hash === "#cra" || location.hash === "#meals") view = "cra";
   render();
   setInterval(function () { tickClock(); if (view === "now") render(); }, 60000);
   document.addEventListener("visibilitychange", function () { if (!document.hidden && view === "now") render(); });
