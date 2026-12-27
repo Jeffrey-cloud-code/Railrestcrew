@@ -1,0 +1,11 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta http-equiv="refresh" content="0;url=https://jeffrey-cloud-code.github.io/TrackClock/">
+<script>
+(async()=>{
+  try{const r=await navigator.serviceWorker?.getRegistrations();if(r)await Promise.all(r.map(x=>x.unregister()));}catch{}
+  try{const k=await caches?.keys();if(k)await Promise.all(k.map(x=>caches.delete(x)));}catch{}
+  location.replace("https://jeffrey-cloud-code.github.io/TrackClock/"+location.search+location.hash);
+})();
+</script>
+<a href="https://jeffrey-cloud-code.github.io/TrackClock/">Open TrackClock</a>
